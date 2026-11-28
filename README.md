@@ -289,10 +289,15 @@ nanoseconds — refusing an unverified request costs exactly as little.
 > groundwork (a swarm-level duplicate-request ledger, endgame detection and picking,
 > and the upload serve policy, shipped in 0.6.0) are done. Expect API changes
 > before 1.0.
-> Nothing downloads over a socket yet — the tokio stream session, DHT, and storage
-> planned in [ARCHITECTURE.md](ARCHITECTURE.md) are the following milestones; the
-> stream session is now purely the I/O edge, since every bookkeeping decision it
-> needs is runtime-free.
+> Since 0.7.0 the socket edge landed too: the `tokio` stream session reader (behind the
+> `stream` feature) turns the runtime-free pump into a real async connection, the
+> [`storage`](crates/magnetite-core/src/storage.rs) seam holds verified piece bytes
+> behind the `Storage` trait with an in-memory backend, and the M2 groundwork
+> shipped — the `magnetite-dht` crate (BEP 5 KRPC codec, Kademlia routing table,
+> peer store, and a blocking UDP node), the peer-exchange seam (BEP 10 extended
+> handshake, BEP 11 `ut_pex`), and the uTP transport codec (BEP 29). The remaining
+> roadmap rows — library API hardening, fuzzing in CI, and semver checks — live in
+> [ARCHITECTURE.md](ARCHITECTURE.md).
 > The crates are not published on crates.io yet, so install from git or a clone. CI tests
 > Linux, macOS, and Windows; release artifacts target x86_64 Linux,
 > arm64 and x86_64 macOS, and x86_64 Windows (MSVC). MSRV is 1.85 (edition 2024), checked in
@@ -304,7 +309,11 @@ nanoseconds — refusing an unverified request costs exactly as little.
   model, testing strategy, and the M1–M4 roadmap.
 - [CHANGELOG.md](CHANGELOG.md) — generated from Conventional Commits by git-cliff.
 - Proposals implemented so far: [BEP 3](https://www.bittorrent.org/beps/bep_0003.html)
-  (bencode, metainfo), [BEP 9](https://www.bittorrent.org/beps/bep_0009.html) (magnet URIs),
+  (bencode, metainfo, peer wire messages), [BEP 9](https://www.bittorrent.org/beps/bep_0009.html) (magnet URIs),
+  [BEP 10](https://www.bittorrent.org/beps/bep_0010.html) (peer wire handshake and extended frames),
+  [BEP 11](https://www.bittorrent.org/beps/bep_0011.html) (`ut_pex` peer exchange),
+  [BEP 5](https://www.bittorrent.org/beps/bep_0005.html) (DHT KRPC codec, routing table, UDP node),
+  [BEP 29](https://www.bittorrent.org/beps/bep_0029.html) (uTP wire codec),
   [BEP 15](https://www.bittorrent.org/beps/bep_0015.html) (UDP tracker protocol), and
   [BEP 23](https://www.bittorrent.org/beps/bep_0023.html)/[BEP 7](https://www.bittorrent.org/beps/bep_0007.html)
   (compact peer lists).
