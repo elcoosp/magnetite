@@ -19,9 +19,11 @@
 //! the hardened `magnetite_core::bencode` codec), adversarial datagrams are
 //! typed errors — never panics — and the only I/O is blocking
 //! [`std::net::UdpSocket`], so embedders can drive it from any executor or
-//! none at all. The async half of the plan row — the session state machine
-//! behind `&self` with internal tasks (iterative lookups, bootstrap, table
-//! refresh) — stays future work, as do PEX and uTP.
+//! none at all. The peer-exchange (BEP 11) and uTP (BEP 29) groundwork has
+//! since shipped in `magnetite-core`; the async half of the plan row — the
+//! session state machine behind `&self` with internal tasks (iterative
+//! lookups, bootstrap, table refresh) — stays future work at the time of
+//! this paragraph.
 //!
 //! ## House rules
 //!
@@ -49,6 +51,9 @@ pub mod contact;
 pub mod krpc;
 pub mod node;
 pub mod node_id;
+#[cfg(feature = "session")]
+pub mod session;
+pub mod state;
 pub mod store;
 pub mod table;
 
@@ -56,5 +61,6 @@ pub use contact::{COMPACT_V4_LEN, COMPACT_V6_LEN, Contact};
 pub use krpc::{Message, Method, QueryArgs, Response};
 pub use node::{DhtNode, GetPeersReply, ServedEvent};
 pub use node_id::NodeId;
+pub use state::DhtState;
 pub use store::{MAX_PEERS_PER_INFOHASH, PeerStore, TOKEN_LEN, TokenIssuer};
 pub use table::{InsertOutcome, KBUCKET_SIZE, RoutingTable};
