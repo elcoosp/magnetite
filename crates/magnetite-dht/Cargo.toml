@@ -19,14 +19,44 @@ sha1 = { workspace = true }
 # Spans on the node seams (`node::serve_once`, `node::transact`): no-ops
 # without a subscriber, so embedders pay nothing unless they opt in.
 tracing = { workspace = true }
+# The async session engine (the plan's "session state machine behind `&self`
+# + internal tasks"), behind the `session` feature so the blocking groundwork
+# stays the default; the runtime-free `DhtState` both engines pump is always
+# compiled.
+tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
-criterion = { workspace = true }
+# The session bench drives an async lookup, so the tokio executor binding
+# rides along (`async_tokio`); the sync benches never touch it.
+criterion = { workspace = true, features = ["async_tokio"] }
 proptest = { workspace = true }
+tokio = { workspace = true }
+
+[features]
+# `session` adds the async engine: one internal task answers queries off the
+# socket while iterative lookups, bootstrap, and bucket refresh run as
+# further internal tasks, all sharing the runtime-free `DhtState` behind
+# `&self`. It is off by default so the crate keeps working from any executor
+# — or none at all.
+session = ["dep:tokio"]
 
 [[bench]]
 name = "krpc"
 harness = false
+
+# The session bench drives a real iterative lookup over loopback UDP plus
+# the runtime-free candidate ranking the rounds consume, so it needs the
+# async engine compiled in.
+[[bench]]
+name = "session"
+harness = false
+required-features = ["session"]
+
+# The session example needs the async engine's runtime for its loopback
+# bootstrap-and-lookup demo.
+[[example]]
+name = "dht_session"
+required-features = ["session"]
 
 [lints]
 workspace = true
