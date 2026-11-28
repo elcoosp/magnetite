@@ -1,6 +1,14 @@
 [workspace]
 resolver = "3"
-members = ["crates/magnetite-core", "crates/magnetite", "crates/magnetite-dht"]
+members = [
+    "crates/magnetite-core",
+    "crates/magnetite",
+    "crates/magnetite-dht",
+    "crates/magnetite-strategies",
+]
+# The `fuzz/` scaffold is its own workspace (libFuzzer targets need the
+# nightly toolchain and must never ride the stable gates' build).
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.7.0"
@@ -17,6 +25,7 @@ categories = ["network-programming", "parser-implementations"]
 # against crates.io at bootstrap time; Dependabot keeps them fresh weekly.
 [workspace.dependencies]
 magnetite-core = { path = "crates/magnetite-core", version = "0.7.0" }
+magnetite-strategies = { path = "crates/magnetite-strategies", version = "0.7.0" }
 anyhow = "1.0.104"
 assert_cmd = "2.2.2"
 clap = { version = "4.6.7", features = ["derive", "wrap_help"] }
