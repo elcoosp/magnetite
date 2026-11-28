@@ -1,0 +1,83 @@
+[package]
+name = "magnetite-fuzz"
+description = "libFuzzer targets for magnetite, derived from the shared property strategies"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+magnetite-core = { path = "../crates/magnetite-core" }
+# The targets' structured generators are the exact strategies the property
+# suites use — the M4 row's "fuzz targets derived from tests/properties.rs
+# strategies", enforced by the dependency instead of by copy-paste.
+magnetite-strategies = { path = "../crates/magnetite-strategies" }
+proptest = "1.12.0"
+
+# The targets' helper lives in this crate's lib so every target imports
+# the same corpus-to-strategy bridge.
+[lib]
+
+# Own workspace: the fuzz targets need the nightly toolchain (libFuzzer's
+# coverage instrumentation), so they must never ride the stable gates'
+# build — the root workspace excludes this directory.
+[workspace]
+
+[[bin]]
+name = "bencode_codec"
+path = "fuzz_targets/bencode_codec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tracker_packets"
+path = "fuzz_targets/tracker_packets.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_wire"
+path = "fuzz_targets/peer_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pex"
+path = "fuzz_targets/pex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "utp"
+path = "fuzz_targets/utp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session_pump"
+path = "fuzz_targets/session_pump.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "endgame_board"
+path = "fuzz_targets/endgame_board.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "piece_verify"
+path = "fuzz_targets/piece_verify.rs"
+test = false
+doc = false
+bench = false
