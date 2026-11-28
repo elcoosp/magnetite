@@ -1,0 +1,50 @@
+name: Fuzz
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly, before the workday: libFuzzer runs need the nightly
+    # toolchain, so this stays out of the per-PR critical path.
+    - cron: "0 3 * * 1"
+  pull_request:
+    paths:
+      - "fuzz/**"
+      - "crates/magnetite-core/**"
+      - "crates/magnetite-strategies/**"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  fuzz:
+    name: fuzz smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # libFuzzer's coverage instrumentation is nightly-only; the `fuzz/`
+      # scaffold is excluded from the root workspace so the stable gates
+      # never build it.
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Build every target
+        run: cargo fuzz build
+      - name: Smoke-run each target
+        # A short deterministic run per target: the invariants must hold
+        # under the fuzzer, not just compile. Real corpus-building runs are
+        # scheduled or local (see fuzz/README.md).
+        run: |
+          targets=$(cargo fuzz list)
+          for target in $targets; do
+            echo "::group::cargo fuzz run $target"
+            cargo fuzz run "$target" -- -max_total_time=30 -rss_limit_mb=4096
+            echo "::endgroup::"
+          done
