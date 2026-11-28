@@ -9,8 +9,8 @@
 //! previous slot, the grace window BEP 5 recommends.
 //!
 //! The peer store is the swarm-side ledger: per info hash, a bounded
-//! list of announced `IPv4` endpoints, most recent first. IPv6 announces
-//! ride the same seam in a later dual-stack drop.
+//! list of announced endpoints (`IPv4` or `IPv6`, split by the dispatcher
+//! into `values`/`values6`), most recent first.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -50,7 +50,10 @@ impl TokenIssuer {
         let mut secret = [0_u8; 16];
         secret[0..8].copy_from_slice(&now.to_be_bytes());
         secret[8..12].copy_from_slice(&pid);
-        secret[12..16].copy_from_slice(&pid);
+        // The fourth quarter mixes the pid into the timestamp so the two
+        // pid quarters never carry identical bytes.
+        secret[12..16]
+            .copy_from_slice(&(now ^ u64::from(u32::from_be_bytes(pid))).to_be_bytes()[0..4]);
         Self::with_secret(secret)
     }
 
