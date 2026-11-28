@@ -7,9 +7,12 @@
 //! ignored, never fatal), and typed errors for every failure. Unlike the
 //! tracker there are *two* halves on one socket — a node both asks and
 //! answers — so the server half is a one-datagram [`DhtNode::serve_once`]
-//! the caller loops on, single-threaded and runtime-free. The async engine
-//! (the plan's "session state machine behind `&self` + internal tasks") is
-//! the next DHT drop; this node is the testable substrate it will pump.
+//! the caller loops on, single-threaded and runtime-free. All the
+//! bookkeeping lives in the runtime-free [`DhtState`] this node composes:
+//! the async engine (the plan's "session state machine behind `&self` +
+//! internal tasks", the `session` feature) pumps the exact same state, so
+//! serving semantics cannot drift between the two engines; this node is
+//! the testable substrate both pump.
 //!
 //! Serving a query does what a BEP 5 node does with the routing table:
 //! every answered query first records the sender as a contact, `find_node`
@@ -24,108 +27,25 @@ use std::time::{Duration, Instant};
 
 use magnetite_core::error::{Error, Result};
 
-use crate::contact::Contact;
-use crate::krpc::{
-    self, METHOD_UNKNOWN_ERROR, Message, Method, PROTOCOL_ERROR, QueryArgs, Response,
-    next_transaction_id,
-};
+use crate::krpc::{self, Message, QueryArgs, Response, next_transaction_id};
 use crate::node_id::NodeId;
-use crate::store::{PeerStore, TokenIssuer};
-use crate::table::{KBUCKET_SIZE, RoutingTable};
+// The shared substrate's public types stay reachable through `node` (the
+// path the crate root re-exports), for API compatibility with the
+// groundwork release.
+use crate::state::{DhtState, reply_from_expected_peer};
+pub use crate::state::{GetPeersReply, ServedEvent};
 
 /// Wire size of a receive buffer: KRPC datagrams ride UDP, so nothing
 /// beyond one IP datagram can arrive.
 const MAX_DATAGRAM_LEN: usize = 65_536;
 
-/// What one served datagram turned into, for callers that log, test, or
-/// drive swarm logic off the answers their node gave.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ServedEvent {
-    /// A `ping` was answered; the sender is now a table contact.
-    Pinged {
-        /// The sender's contact (id from the query, address from the
-        /// datagram source).
-        contact: Contact,
-    },
-    /// A `find_node` was answered with `returned` contacts.
-    NeighborsServed {
-        /// The sender's contact.
-        contact: Contact,
-        /// How many contacts the reply carried.
-        returned: usize,
-    },
-    /// A `get_peers` was answered with a fresh token and `peers_returned`
-    /// stored endpoints.
-    PeersServed {
-        /// The sender's contact.
-        contact: Contact,
-        /// The swarm that was asked about.
-        info_hash: [u8; 20],
-        /// How many `values`/`values6` entries the reply carried.
-        peers_returned: usize,
-    },
-    /// An `announce_peer` was accepted and recorded.
-    AnnounceAccepted {
-        /// The sender's contact.
-        contact: Contact,
-        /// The swarm that was announced.
-        info_hash: [u8; 20],
-        /// The peer port that was stored (the announced one, or the
-        /// datagram's source port under `implied_port`).
-        stored_port: u16,
-    },
-    /// An `announce_peer` was refused: the token did not verify, and a
-    /// KRPC 203 protocol error went back.
-    TokenRefused {
-        /// The sender's contact.
-        contact: Contact,
-        /// The swarm the announce claimed.
-        info_hash: [u8; 20],
-    },
-    /// An unknown method was answered with KRPC error 204.
-    UnknownMethod {
-        /// The transaction id the error reply echoed.
-        transaction_id: Vec<u8>,
-    },
-    /// A datagram failed to parse and was dropped as data — no reply, no
-    /// crash; the loop lives on.
-    Malformed {
-        /// The parse failure, for the caller's log.
-        reason: String,
-    },
-    /// A response or error datagram arrived while serving and no client
-    /// transaction was waiting for it. The async engine pairs in-flight
-    /// client state with the socket; this groundwork drops the stray.
-    StrayReply,
-    /// The read timeout elapsed with no datagram.
-    Timeout,
-}
-
-/// What a `get_peers` reply hands the caller: the token for the upcoming
-/// announce plus the swarm endpoints and closer contacts the node knows.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GetPeersReply {
-    /// The announce token to echo in `announce_peer`.
-    pub token: Vec<u8>,
-    /// Compact `IPv4` peer endpoints, most recent first.
-    pub values: Vec<SocketAddr>,
-    /// Compact `IPv6` peer endpoints, when the node knows dual-stack peers.
-    pub values6: Vec<SocketAddr>,
-    /// `IPv4` contacts closer to the swarm than the replier.
-    pub nodes: Vec<Contact>,
-    /// `IPv6` contacts closer to the swarm than the replier.
-    pub nodes6: Vec<Contact>,
-}
-
-/// A blocking BEP 5 node: one UDP socket, a Kademlia table, a peer store,
-/// and a token issuer, driven by the caller from any executor or none.
+/// A blocking BEP 5 node: one UDP socket and the shared [`DhtState`] —
+/// a Kademlia table, a peer store, and a token issuer — driven by the
+/// caller from any executor or none.
 #[derive(Debug)]
 pub struct DhtNode {
     socket: UdpSocket,
-    self_id: NodeId,
-    table: RoutingTable,
-    store: PeerStore,
-    tokens: TokenIssuer,
+    state: DhtState,
     timeout: Duration,
 }
 
@@ -140,10 +60,7 @@ impl DhtNode {
         socket.set_write_timeout(Some(timeout))?;
         Ok(Self {
             socket,
-            self_id,
-            table: RoutingTable::new(self_id),
-            store: PeerStore::new(),
-            tokens: TokenIssuer::new(),
+            state: DhtState::new(self_id),
             timeout,
         })
     }
@@ -151,7 +68,7 @@ impl DhtNode {
     /// This node's Kademlia id.
     #[must_use]
     pub fn self_id(&self) -> NodeId {
-        self.self_id
+        self.state.self_id()
     }
 
     /// The bound UDP endpoint (the address peers should reach us on).
@@ -164,32 +81,32 @@ impl DhtNode {
 
     /// The routing table this node has built from the queries it answered.
     #[must_use]
-    pub fn table(&self) -> &RoutingTable {
-        &self.table
+    pub fn table(&self) -> &crate::table::RoutingTable {
+        self.state.table()
     }
 
     /// Mutable table access, for callers that seed or drain contacts.
     #[must_use]
-    pub fn table_mut(&mut self) -> &mut RoutingTable {
-        &mut self.table
+    pub fn table_mut(&mut self) -> &mut crate::table::RoutingTable {
+        self.state.table_mut()
     }
 
     /// The peer store this node's announces have filled.
     #[must_use]
-    pub fn store(&self) -> &PeerStore {
-        &self.store
+    pub fn store(&self) -> &crate::store::PeerStore {
+        self.state.store()
     }
 
     /// Mutable store access, for callers that seed or drain endpoints.
     #[must_use]
-    pub fn store_mut(&mut self) -> &mut PeerStore {
-        &mut self.store
+    pub fn store_mut(&mut self) -> &mut crate::store::PeerStore {
+        self.state.store_mut()
     }
 
     /// The token issuer this node answers `get_peers` with.
     #[must_use]
-    pub fn tokens(&self) -> &TokenIssuer {
-        &self.tokens
+    pub fn tokens(&self) -> &crate::store::TokenIssuer {
+        self.state.tokens()
     }
 
     /// Sends a `ping` and returns the replier's node id.
@@ -202,8 +119,8 @@ impl DhtNode {
         let reply = self.transact(
             &Message::Query {
                 transaction_id: std::borrow::Cow::Owned(transaction_id.to_vec()),
-                method: Method::Ping,
-                args: QueryArgs::Ping { id: self.self_id },
+                method: crate::krpc::Method::Ping,
+                args: QueryArgs::Ping { id: self.self_id() },
             },
             addr,
         )?;
@@ -216,14 +133,18 @@ impl DhtNode {
     ///
     /// # Errors
     /// Same contract as [`DhtNode::ping`].
-    pub fn find_node(&self, addr: SocketAddr, target: &NodeId) -> Result<Vec<Contact>> {
+    pub fn find_node(
+        &self,
+        addr: SocketAddr,
+        target: &NodeId,
+    ) -> Result<Vec<crate::contact::Contact>> {
         let transaction_id = next_transaction_id();
         let reply = self.transact(
             &Message::Query {
                 transaction_id: std::borrow::Cow::Owned(transaction_id.to_vec()),
-                method: Method::FindNode,
+                method: crate::krpc::Method::FindNode,
                 args: QueryArgs::FindNode {
-                    id: self.self_id,
+                    id: self.self_id(),
                     target: *target,
                 },
             },
@@ -243,9 +164,9 @@ impl DhtNode {
         let reply = self.transact(
             &Message::Query {
                 transaction_id: std::borrow::Cow::Owned(transaction_id.to_vec()),
-                method: Method::GetPeers,
+                method: crate::krpc::Method::GetPeers,
                 args: QueryArgs::GetPeers {
-                    id: self.self_id,
+                    id: self.self_id(),
                     info_hash: *info_hash,
                 },
             },
@@ -282,9 +203,9 @@ impl DhtNode {
         self.transact(
             &Message::Query {
                 transaction_id: std::borrow::Cow::Owned(transaction_id.to_vec()),
-                method: Method::AnnouncePeer,
+                method: crate::krpc::Method::AnnouncePeer,
                 args: QueryArgs::AnnouncePeer {
-                    id: self.self_id,
+                    id: self.self_id(),
                     info_hash: *info_hash,
                     port,
                     token: token.to_vec(),
@@ -334,161 +255,13 @@ impl DhtNode {
         else {
             return Ok(ServedEvent::StrayReply);
         };
-        let (event, reply) = self.dispatch(transaction_id.as_ref(), &method, &args, from)?;
+        let (event, reply) =
+            self.state
+                .answer_query(transaction_id.as_ref(), &method, &args, from)?;
         if let Some(bytes) = reply {
             self.socket.send_to(&bytes, from)?;
         }
         Ok(event)
-    }
-
-    /// Builds the reply for a parsed query — `(event, optional reply
-    /// datagram)`. Error replies (`204`, bad token) come back already
-    /// encoded in the slot, everything else is encoded once on the way out.
-    fn dispatch(
-        &mut self,
-        transaction_id: &[u8],
-        method: &Method,
-        args: &QueryArgs,
-        from: SocketAddr,
-    ) -> Result<(ServedEvent, Option<Vec<u8>>)> {
-        // Unknown method (or a known one with unknown-shaped arguments —
-        // the parser never produces that pair, but the dispatch stays
-        // total): answer KRPC 204 / 203 with the caller's transaction id.
-        let unknown = matches!(method, Method::Unknown(_)) || matches!(args, QueryArgs::Unknown);
-        if unknown {
-            let (code, text) = if matches!(method, Method::Unknown(_)) {
-                (METHOD_UNKNOWN_ERROR, "Method Unknown")
-            } else {
-                (PROTOCOL_ERROR, "Malformed arguments")
-            };
-            let reply = krpc_error_datagram(transaction_id, code, text)?;
-            let event = if matches!(method, Method::Unknown(_)) {
-                ServedEvent::UnknownMethod {
-                    transaction_id: transaction_id.to_vec(),
-                }
-            } else {
-                ServedEvent::Malformed {
-                    reason: "known method with unknown arguments".into(),
-                }
-            };
-            return Ok((event, Some(reply)));
-        }
-        let contact =
-            contact_from_args(args, from).expect("a known method always carries the sender id");
-        // Every answered query records the sender, exactly what a BEP 5
-        // node does with its routing table.
-        let _ = self.table.insert(contact.clone());
-        match args {
-            QueryArgs::Ping { .. } => Ok((
-                ServedEvent::Pinged { contact },
-                Some(response_datagram(&Response::pong(
-                    transaction_id.to_vec(),
-                    self.self_id,
-                ))?),
-            )),
-            QueryArgs::FindNode { target, .. } => {
-                let nodes = self.table.closest_to(target, KBUCKET_SIZE);
-                let returned = nodes.len();
-                Ok((
-                    ServedEvent::NeighborsServed { contact, returned },
-                    Some(response_datagram(&Response::neighbors(
-                        transaction_id.to_vec(),
-                        self.self_id,
-                        nodes,
-                    ))?),
-                ))
-            }
-            QueryArgs::GetPeers { info_hash, .. } => {
-                let token = self.tokens.issue(&from).to_vec();
-                let (values, values6) = self.split_stored_peers(info_hash);
-                let peers_returned = values.len() + values6.len();
-                let target = NodeId::from_bytes(*info_hash);
-                let nodes = self.table.closest_to(&target, KBUCKET_SIZE);
-                let reply = Response::get_peers(
-                    transaction_id.to_vec(),
-                    self.self_id,
-                    token,
-                    values,
-                    nodes,
-                );
-                Ok((
-                    ServedEvent::PeersServed {
-                        contact,
-                        info_hash: *info_hash,
-                        peers_returned,
-                    },
-                    Some(response_datagram(&reply)?),
-                ))
-            }
-            QueryArgs::AnnouncePeer { .. } => {
-                self.dispatch_announce(transaction_id, contact, args, from)
-            }
-            // Handled by the `unknown` branch above.
-            QueryArgs::Unknown => Ok((ServedEvent::Timeout, None)),
-        }
-    }
-
-    /// Splits the stored endpoints for one swarm into the `values` (IPv4)
-    /// and `values6` (IPv6) shapes the reply encodes.
-    fn split_stored_peers(&self, info_hash: &[u8; 20]) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
-        let (mut values, mut values6) = (Vec::new(), Vec::new());
-        for peer in self.store.peers(info_hash) {
-            if peer.is_ipv4() {
-                values.push(*peer);
-            } else {
-                values6.push(*peer);
-            }
-        }
-        (values, values6)
-    }
-
-    /// The `announce_peer` half of the dispatch: verify the token, store
-    /// the claim, and answer.
-    fn dispatch_announce(
-        &mut self,
-        transaction_id: &[u8],
-        contact: Contact,
-        args: &QueryArgs,
-        from: SocketAddr,
-    ) -> Result<(ServedEvent, Option<Vec<u8>>)> {
-        let QueryArgs::AnnouncePeer {
-            info_hash,
-            port,
-            token,
-            implied_port,
-            ..
-        } = args
-        else {
-            return Ok((ServedEvent::Timeout, None));
-        };
-        if !self.tokens.verify(&from, token) {
-            let reply = krpc_error_datagram(
-                transaction_id,
-                PROTOCOL_ERROR,
-                "announce token did not verify",
-            )?;
-            return Ok((
-                ServedEvent::TokenRefused {
-                    contact,
-                    info_hash: *info_hash,
-                },
-                Some(reply),
-            ));
-        }
-        let stored_port = if *implied_port { from.port() } else { *port };
-        self.store
-            .announce(info_hash, SocketAddr::new(from.ip(), stored_port));
-        Ok((
-            ServedEvent::AnnounceAccepted {
-                contact,
-                info_hash: *info_hash,
-                stored_port,
-            },
-            Some(response_datagram(&Response::announce(
-                transaction_id.to_vec(),
-                self.self_id,
-            ))?),
-        ))
     }
 
     /// Sends one query and waits for the matching reply: datagrams from a
@@ -543,48 +316,12 @@ impl DhtNode {
     }
 }
 
-/// Whether a reply datagram plausibly answers the query we sent to `addr`:
-/// port and address family must match. Full-address equality would reject
-/// every reply from a wildcard-bound node — its [`DhtNode::local_addr`]
-/// reports `0.0.0.0:port`, while the OS stamps replies with the interface
-/// address (`127.0.0.1:port` on loopback) — so the port carries the match.
-fn reply_from_expected_peer(from: SocketAddr, addr: SocketAddr) -> bool {
-    from.port() == addr.port() && from.is_ipv4() == addr.is_ipv4()
-}
-
 /// The transaction id of an outgoing query, for reply matching.
 fn query_transaction_id<'a>(query: &'a Message<'a>) -> &'a [u8] {
     match query {
         Message::Query { transaction_id, .. } => transaction_id.as_ref(),
         _ => &[],
     }
-}
-
-/// Builds a contact from a query's sender id and datagram source.
-fn contact_from_args(args: &QueryArgs, from: SocketAddr) -> Option<Contact> {
-    let id = match args {
-        QueryArgs::Ping { id }
-        | QueryArgs::FindNode { id, .. }
-        | QueryArgs::GetPeers { id, .. }
-        | QueryArgs::AnnouncePeer { id, .. } => *id,
-        QueryArgs::Unknown => return None,
-    };
-    Some(Contact { id, addr: from })
-}
-
-/// Encodes a KRPC error reply datagram.
-fn krpc_error_datagram(transaction_id: &[u8], code: u32, message: &str) -> Result<Vec<u8>> {
-    Message::Error {
-        transaction_id: std::borrow::Cow::Owned(transaction_id.to_vec()),
-        code,
-        message: message.to_owned(),
-    }
-    .encode_to_vec()
-}
-
-/// Encodes a response datagram.
-fn response_datagram(response: &Response<'_>) -> Result<Vec<u8>> {
-    Message::Response(response.clone()).encode_to_vec()
 }
 
 #[cfg(test)]
@@ -615,7 +352,7 @@ mod tests {
         assert_eq!(
             event,
             ServedEvent::Pinged {
-                contact: Contact {
+                contact: crate::contact::Contact {
                     id: NodeId::from_bytes([0x22; 20]),
                     addr: SocketAddr::from(([127, 0, 0, 1], client_addr.port())),
                 }
@@ -665,7 +402,7 @@ mod tests {
         // The store records the source address family; the dispatch splits
         // values by family so a v6 endpoint is never mangled into a 6-byte
         // v4 entry.
-        let mut store = PeerStore::new();
+        let mut store = crate::store::PeerStore::new();
         let v6: SocketAddr = "[2001:db8::1]:6881".parse().expect("parses");
         store.announce(&[0x09; 20], v6);
         let (values, values6): (Vec<SocketAddr>, Vec<SocketAddr>) = store
