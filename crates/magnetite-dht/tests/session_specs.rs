@@ -16,6 +16,15 @@
 //!
 //! Every peer in these specs is a real blocking [`DhtNode`] on a thread, so
 //! the session is exercised over actual loopback UDP datagrams.
+//!
+//! The announce specs pin the last leg of the **M2** row's BEP 5 loop on the
+//! async engine — the one the blocking [`DhtNode`] already has as
+//! `announce_peer`: a `get_peers` walk collects the announce tokens, the
+//! `announce_peer` queries echo them, and the stored claim comes back to a
+//! fresh `get_peers` (`ARCHITECTURE.md` §9, **M2**: *"DHT (BEP 5), PEX, uTP
+//! (BEP 29) — session state machine behind `&self` + internal tasks"*; the
+//! blocking engine's `node::DhtNode::announce_peer` is the reference
+//! implementation the session must match).
 
 #![cfg(feature = "session")]
 
@@ -259,5 +268,93 @@ async fn bootstrap_without_a_responding_seed_is_a_typed_error() {
     assert!(
         err.to_string().contains("no seed"),
         "the error names the failed bootstrap: {err}"
+    );
+}
+
+#[tokio::test]
+async fn announce_claims_the_endpoint_and_a_fresh_peer_discovers_it() {
+    const TORRENT_PORT: u16 = 6_881;
+    let info_hash = [0xAB_u8; 20];
+    // The full BEP 5 loop over the async engine: the session walks the
+    // swarm with `get_peers` (collecting every responder's announce token),
+    // echoes each token back in `announce_peer`, and a fresh session's
+    // `get_peers` later returns the claimed endpoint — exactly the flow the
+    // blocking `DhtNode::announce_peer` gives embedders today.
+    let seed_far = Seed::spawn(0x22, &[], None);
+    let seed_near = Seed::spawn(0x11, &[contact(0x22, seed_far.addr.port())], None);
+    let session = DhtSession::bind(session_config())
+        .await
+        .expect("session binds");
+    session
+        .bootstrap(&[seed_near.addr])
+        .await
+        .expect("bootstrap succeeds");
+
+    let outcome = session
+        .announce(&info_hash, TORRENT_PORT)
+        .await
+        .expect("the announce lands");
+    assert_eq!(outcome.info_hash, info_hash, "the outcome names the swarm");
+    let accepted_ids: Vec<NodeId> = outcome.accepted.iter().map(|c| c.id).collect();
+    assert!(
+        accepted_ids.contains(&NodeId::from_bytes([0x11; 20])),
+        "the near seed accepted the claim: {accepted_ids:?}"
+    );
+    assert!(
+        accepted_ids.contains(&NodeId::from_bytes([0x22; 20])),
+        "the far seed accepted the claim: {accepted_ids:?}"
+    );
+    assert!(
+        outcome.missed.is_empty(),
+        "every responder confirmed the claim: {:?}",
+        outcome.missed
+    );
+    let stats = session.stats();
+    assert_eq!(stats.announces_run, 1, "the announce is counted");
+
+    // The claim is on the seeds: a fresh session drains it with get_peers.
+    let leech = DhtSession::bind(session_config())
+        .await
+        .expect("leech session binds");
+    leech
+        .bootstrap(&[seed_near.addr])
+        .await
+        .expect("leech bootstrap succeeds");
+    let peers = leech
+        .peers_for(&info_hash)
+        .await
+        .expect("the swarm is asked");
+    assert_eq!(
+        peers,
+        vec![SocketAddr::from(([127, 0, 0, 1], TORRENT_PORT))],
+        "the announced endpoint came back through the swarm"
+    );
+
+    // Belt and braces: the seeds' own stores hold the claim.
+    let near = seed_near.stop_serving();
+    let far = seed_far.stop_serving();
+    for (id, node) in [("near", near), ("far", far)] {
+        let stored = node.store().peers(&info_hash);
+        assert_eq!(
+            stored,
+            vec![SocketAddr::from(([127, 0, 0, 1], TORRENT_PORT))],
+            "the {id} seed stored the announced endpoint"
+        );
+    }
+}
+
+#[tokio::test]
+async fn announce_without_any_responding_node_is_a_typed_error() {
+    let session = DhtSession::bind(session_config())
+        .await
+        .expect("session binds");
+    let info_hash = [0xCD_u8; 20];
+    let err = session
+        .announce(&info_hash, 6_881)
+        .await
+        .expect_err("no node responded to the walk");
+    assert!(
+        err.to_string().contains("announce"),
+        "the error names the failed announce: {err}"
     );
 }
