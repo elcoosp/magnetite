@@ -1,7 +1,9 @@
 //! Benchmarks for the piece verifier: SHA-1 verdicts over assembled piece
-//! bytes — the pass path, the mismatch path, and a whole download.
+//! bytes — the pass path, the mismatch path, a whole download, and the
+//! shared-table construction cost.
 
 use std::hint::black_box;
+use std::sync::Arc;
 
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use magnetite_core::verify::PieceVerifier;
@@ -65,6 +67,20 @@ fn bench_verify(c: &mut Criterion) {
                         .unwrap();
                 }
             },
+            BatchSize::LargeInput,
+        );
+    });
+
+    // The piece-sharing pass (`ARCHITECTURE.md` §7): adopting the
+    // metainfo's shared digest table is a reference-count bump — no copy
+    // of the 20 KiB of digests the borrowed constructor borrows and an
+    // owning verifier would have to duplicate.
+    let shared: Arc<[u8]> = download_hashes.clone().into();
+    group.throughput(Throughput::Bytes(shared.len() as u64));
+    group.bench_function("verifier/from-shared-construction-1024", |b| {
+        b.iter_batched(
+            || Arc::clone(&shared),
+            |digests| PieceVerifier::from_shared(digests, DOWNLOAD_PIECES).unwrap(),
             BatchSize::LargeInput,
         );
     });
