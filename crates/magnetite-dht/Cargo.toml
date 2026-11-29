@@ -58,5 +58,12 @@ required-features = ["session"]
 name = "dht_session"
 required-features = ["session"]
 
+# The announce example drives the async engine's full BEP 5 loop — token
+# walk, announce echo, and the fresh get_peers that discovers the claim —
+# so it needs the same runtime.
+[[example]]
+name = "dht_announce"
+required-features = ["session"]
+
 [lints]
 workspace = true
