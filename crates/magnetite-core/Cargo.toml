@@ -34,6 +34,8 @@ criterion = { workspace = true }
 # "fuzz targets derived from tests/properties.rs strategies").
 magnetite-strategies = { workspace = true }
 proptest = { workspace = true }
+# The file-storage specs build disposable download directories.
+tempfile = { workspace = true }
 tokio = { workspace = true }
 tracing-subscriber = { workspace = true }
 
