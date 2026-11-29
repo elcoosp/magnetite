@@ -20,10 +20,14 @@
 //! typed errors — never panics — and the only I/O is blocking
 //! [`std::net::UdpSocket`], so embedders can drive it from any executor or
 //! none at all. The peer-exchange (BEP 11) and uTP (BEP 29) groundwork has
-//! since shipped in `magnetite-core`; the async half of the plan row — the
-//! session state machine behind `&self` with internal tasks (iterative
-//! lookups, bootstrap, table refresh) — stays future work at the time of
-//! this paragraph.
+//! since shipped in `magnetite-core`, and the async half of the plan row —
+//! the session state machine behind `&self` with internal tasks (iterative
+//! lookups, bootstrap, table refresh) — ships behind this crate's
+//! `session` feature: one internal task answers queries off the socket
+//! while lookups, bootstrap, and bucket refresh run as further internal
+//! tasks over the shared runtime-free `DhtState`
+//! (`session::DhtSession`; `cargo run -p magnetite-dht --features session
+//! --example dht_session`).
 //!
 //! ## House rules
 //!
