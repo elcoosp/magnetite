@@ -21,7 +21,7 @@
   </p>
   <p>
     <a href="https://github.com/elcoosp/magnetite/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/elcoosp/magnetite/ci.yml?style=flat-square" alt="CI status"/></a>
-    <a href="https://github.com/elcoosp/magnetite/blob/main/Cargo.toml"><img src="https://img.shields.io/badge/version-0.7.0-blue?style=flat-square" alt="Version 0.7.0"/></a>
+    <a href="https://github.com/elcoosp/magnetite/blob/main/Cargo.toml"><img src="https://img.shields.io/badge/version-0.8.0-blue?style=flat-square" alt="Version 0.8.0"/></a>
     <a href="https://github.com/elcoosp/magnetite/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="License: MIT"/></a>
     <a href="https://github.com/elcoosp/magnetite/blob/main/Cargo.toml"><img src="https://img.shields.io/badge/MSRV-1.85-orange?style=flat-square" alt="MSRV 1.85"/></a>
     <a href="https://github.com/elcoosp/magnetite/blob/main/Cargo.toml"><img src="https://img.shields.io/badge/unsafe_code-forbidden-red?style=flat-square" alt="unsafe code forbidden"/></a>
@@ -295,9 +295,17 @@ nanoseconds — refusing an unverified request costs exactly as little.
 > behind the `Storage` trait with an in-memory backend, and the M2 groundwork
 > shipped — the `magnetite-dht` crate (BEP 5 KRPC codec, Kademlia routing table,
 > peer store, and a blocking UDP node), the peer-exchange seam (BEP 10 extended
-> handshake, BEP 11 `ut_pex`), and the uTP transport codec (BEP 29). The remaining
-> roadmap rows — library API hardening, fuzzing in CI, and semver checks — live in
-> [ARCHITECTURE.md](ARCHITECTURE.md).
+> handshake, BEP 11 `ut_pex`), and the uTP transport codec (BEP 29). The **M4**
+> row is done too: the fuzz targets (derived from the shared
+> [`magnetite-strategies`](crates/magnetite-strategies/src/lib.rs) property
+> strategies) run in CI on a schedule
+> ([`.github/workflows/fuzz.yml`](.github/workflows/fuzz.yml)), the public API is
+> gated by `cargo-semver-checks` against the last release tag, and since 0.8.0
+> the library-API hardening leg ships as well — every public enum whose variant
+> set tracks the ecosystem (the error taxonomy, the wire messages, the
+> session/serve/step events, the piece strategy, uTP's deliveries, and the DHT's
+> KRPC surface) is `#[non_exhaustive]`, so a variant a future drop adds is data
+> in a consumer's catch-all arm, not a compile break.
 > The crates are not published on crates.io yet, so install from git or a clone. CI tests
 > Linux, macOS, and Windows; release artifacts target x86_64 Linux,
 > arm64 and x86_64 macOS, and x86_64 Windows (MSVC). MSRV is 1.85 (edition 2024), checked in
