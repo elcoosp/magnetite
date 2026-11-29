@@ -60,7 +60,35 @@ pub const PROTOCOL_ERROR: u32 = 203;
 pub const METHOD_UNKNOWN_ERROR: u32 = 204;
 
 /// The `q` method name of a query, lenient about which names appear.
+///
+/// ## Forward compatibility
+///
+/// BEP 5 pins these four names, but the DHT ecosystem does not stand
+/// still — extension BEPs add KRPC methods, and the parser's job is to
+/// keep admitting whatever arrives (as [`Method::Unknown`]). The **M4**
+/// row of `ARCHITECTURE.md` §9 — *"Library API hardening, fuzzing in CI
+/// (`cargo-fuzz`), semver checks"* — makes that growth safe for
+/// consumers: the enum is `#[non_exhaustive]`, so a method a future drop
+/// learns to shape lands as data in an existing catch-all arm instead of
+/// a compile error in a consumer's build. The pin is compile-enforced —
+/// an exhaustive `match` from outside this crate must be refused:
+///
+/// ```compile_fail
+/// use magnetite_dht::krpc::Method;
+///
+/// # let method = Method::from_name("ping");
+/// // No catch-all arm: exhaustively matching a `#[non_exhaustive]` enum
+/// // from outside the defining crate is a compile error (E0004).
+/// match method {
+///     Method::Ping => (),
+///     Method::FindNode => (),
+///     Method::GetPeers => (),
+///     Method::AnnouncePeer => (),
+///     Method::Unknown(_) => (),
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Method {
     /// `ping` — "are you there?" with the sender's id.
     Ping,
@@ -106,7 +134,13 @@ impl Method {
 /// The arguments dict of a query, strict about how known methods are
 /// shaped. An unknown method's arguments are not validated (or preserved),
 /// so they carry no data.
+///
+/// The argument shapes track the method set ([`Method`]), so the enum is
+/// `#[non_exhaustive]` for the same M4-hardening reason: a future KRPC
+/// method's arguments land as a new variant that consumers' catch-all
+/// arms absorb, never a compile break.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum QueryArgs {
     /// `ping` arguments: the sender's node id.
     Ping {
