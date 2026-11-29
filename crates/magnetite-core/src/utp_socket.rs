@@ -25,6 +25,24 @@
 //! wraps this socket in an [`tokio::io::AsyncRead`] + [`AsyncWrite`] shell
 //! the `session_stream` reader accepts directly).
 //!
+//! ## The stream shell
+//!
+//! [`UtpStream`] is the `tokio::io` shell over one [`UtpSocket`]: it
+//! implements [`tokio::io::AsyncRead`] + [`tokio::io::AsyncWrite`] so the
+//! peer-wire session reader ([`crate::session_stream::StreamSession`])
+//! accepts it directly, the way it accepts a `TcpStream` — `tokio::io::
+//! split` hands out the read/write halves. The shell owns a driver task
+//! that runs the socket's own pump (`send`/`tick`/`try_recv`/`close`) and
+//! shuttles bytes through bounded queues, so the wire keeps moving while
+//! the caller thinks, routes, or plans: writes queue into a bounded
+//! backlog (one MiB) that the driver paces through the connection's
+//! window, reads drain a queue bounded by the peer's advertised window
+//! (the protocol itself caps what the peer can have in flight), and the
+//! caller's `poll_*` methods never touch the socket — they only lock the
+//! queue state for the length of a copy. Backpressure is the protocol's
+//! own: a full write backlog pends `poll_write`, and a peer whose window
+//! fills paces the driver's sends.
+//!
 //! ## House rules, unchanged from every shipped edge
 //!
 //! - Adversarial input is *data*: garbage bytes, a foreign connection id,
@@ -65,10 +83,16 @@
 //!   listener in [`ConnectionState::SynReceived`] forever.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UdpSocket as TokioUdpSocket;
+use tokio::sync::mpsc;
 
 use crate::error::{Error, Result};
 use crate::utp::{Connection, ConnectionState, Packet, PacketType};
@@ -277,6 +301,13 @@ pub struct UtpSocket {
     buffer: Vec<u8>,
     fin_seen: bool,
     reset_seen: bool,
+    /// Datagrams waiting for the wire: answers the connection produced
+    /// and retransmits the resend queue declared due. Every await point
+    /// in this module leaves a datagram here until its send completes,
+    /// so a cancelled pump (`recv`, `send`, `tick` raced against anything)
+    /// never loses a packet — the head entry only pops after its
+    /// `send_to` has finished.
+    outbox: VecDeque<Vec<u8>>,
 }
 
 impl UtpSocket {
@@ -299,10 +330,11 @@ impl UtpSocket {
         let syn = this.connection.syn_packet(now);
         let seq_nr = syn.header.seq_nr;
         let wire = syn.encode();
-        this.transmit_wire(&wire).await?;
         if !this.resends.record(seq_nr, &wire, now) {
             return Err(Error::Utp("the uTP resend backlog is full".into()));
         }
+        this.queue_wire(&wire);
+        this.flush_outbox().await?;
         let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
         while this.connection.state() == ConnectionState::SynSent {
             if tokio::time::Instant::now() >= deadline {
@@ -317,9 +349,8 @@ impl UtpSocket {
         }
         // The confirming state packet: the listener connects on any packet
         // after its answer, so a quiet initiator completes its half too.
-        let now = this.clock.now_us();
-        this.transmit_wire(&this.connection.state_packet(now).encode())
-            .await?;
+        this.queue_wire(&this.connection.state_packet(this.clock.now_us()).encode());
+        this.flush_outbox().await?;
         tracing::debug!(peer = %this.peer, "uTP handshake complete");
         Ok(this)
     }
@@ -347,9 +378,8 @@ impl UtpSocket {
             }
         };
         let mut this = Self::assemble(socket, peer, Connection::accept_syn(&syn_header));
-        let now = this.clock.now_us();
-        this.transmit_wire(&this.connection.state_packet(now).encode())
-            .await?;
+        this.queue_wire(&this.connection.state_packet(this.clock.now_us()).encode());
+        this.flush_outbox().await?;
         while this.connection.state() == ConnectionState::SynReceived {
             if tokio::time::Instant::now() >= deadline {
                 return Err(Error::Utp("the uTP handshake timed out".into()));
@@ -424,13 +454,19 @@ impl UtpSocket {
             accepted += packet.payload.len();
             let seq_nr = packet.header.seq_nr;
             let wire = packet.encode();
-            self.transmit_wire(&wire).await?;
+            // The resend entry is recorded before the datagram is queued:
+            // a cancelled send between the two would strand a wire packet
+            // with no loss-recovery entry, so the entry always exists
+            // first and the bytes ride the outbox until the wire takes
+            // them.
             if !self.resends.record(seq_nr, &wire, now) {
                 return Err(Error::Utp(
                     "the uTP resend backlog is full: the peer stopped acking".into(),
                 ));
             }
+            self.queue_wire(&wire);
         }
+        self.flush_outbox().await?;
         tracing::trace!(accepted, "uTP send paced");
         Ok(accepted)
     }
@@ -495,6 +531,41 @@ impl UtpSocket {
         }
     }
 
+    /// The non-blocking twin of [`UtpSocket::recv`]: the next in-order
+    /// delivery already unlocked by prior pumps, without waiting. `None`
+    /// means nothing is available right now — keep pumping
+    /// ([`UtpSocket::tick`], [`UtpSocket::recv`]); it is not EOF. An
+    /// empty `Vec` is the peer's EOF (their `ST_FIN` arrived and every
+    /// pending byte drained); a reset is a typed error, exactly like
+    /// [`UtpSocket::recv`].
+    ///
+    /// The stream shell's driver ([`UtpStream`]) lives on this: it pops
+    /// whatever the pumps have unlocked without ever blocking the wire.
+    ///
+    /// # Errors
+    /// Returns [`Error::Utp`] when the peer sent `ST_RESET`, exactly like
+    /// [`UtpSocket::recv`].
+    pub fn try_recv(&mut self) -> Result<Option<Vec<u8>>> {
+        if let Some(data) = self.pending.pop_front() {
+            return Ok(Some(data));
+        }
+        if self.fin_seen {
+            return Ok(Some(Vec::new()));
+        }
+        self.ensure_alive()?;
+        Ok(None)
+    }
+
+    /// Whether some resend entry has backed off past the give-up ceiling:
+    /// the peer has been ack-silent through every retransmit pass and the
+    /// connection is dead by real-client practice — the same verdict
+    /// [`UtpSocket::send_all`] reports as an error, offered to pumps that
+    /// drive the socket with [`UtpSocket::tick`] instead.
+    #[must_use]
+    pub fn stalled(&self) -> bool {
+        self.resends.stalled()
+    }
+
     /// Runs one retransmit pass: drains every inbound datagram waiting on
     /// the socket (retiring acks, buffering data), then re-sends every
     /// datagram whose backoff elapsed — the connection's own
@@ -516,20 +587,21 @@ impl UtpSocket {
     /// Returns [`Error::Io`] when the socket fails; a peer that never
     /// acks the FIN is not an error.
     pub async fn close(&mut self) -> Result<()> {
-        if matches!(
-            self.connection.state(),
-            ConnectionState::Closed | ConnectionState::Reset
-        ) {
+        if matches!(self.connection.state(), ConnectionState::Reset) {
             return Ok(());
         }
+        // Our FIN goes out even when the peer's FIN already landed (the
+        // connection state is `Closed`): the peer's read side waits for
+        // it, TCP-style, so both halves of the wire close — not just ours.
         let now = self.clock.now_us();
         let fin = self.connection.fin_packet(now);
         let seq_nr = fin.header.seq_nr;
         let wire = fin.encode();
-        self.transmit_wire(&wire).await?;
         if !self.resends.record(seq_nr, &wire, now) {
             return Err(Error::Utp("the uTP resend backlog is full".into()));
         }
+        self.queue_wire(&wire);
+        self.flush_outbox().await?;
         for _ in 0..CLOSE_PASSES {
             tokio::time::sleep(PUMP_TICK).await;
             self.tick_pass().await?;
@@ -553,6 +625,7 @@ impl UtpSocket {
             buffer: vec![0_u8; MAX_DATAGRAM_LEN],
             fin_seen: false,
             reset_seen: false,
+            outbox: VecDeque::new(),
         }
     }
 
@@ -577,7 +650,8 @@ impl UtpSocket {
                 let wire = datagram[..len].to_vec();
                 self.buffer = datagram;
                 if from == self.peer {
-                    self.inbound(&wire).await?;
+                    self.inbound(&wire);
+                    self.flush_outbox().await?;
                     Ok(true)
                 } else {
                     Ok(false)
@@ -608,7 +682,7 @@ impl UtpSocket {
             let wire = datagram[..len].to_vec();
             self.buffer = datagram;
             if from == self.peer {
-                self.inbound(&wire).await?;
+                self.inbound(&wire);
             }
         }
         let now = self.clock.now_us();
@@ -619,19 +693,22 @@ impl UtpSocket {
         let due = self.resends.due(now);
         let mut resent = 0_usize;
         for wire in &due {
-            self.transmit_wire(wire).await?;
+            self.queue_wire(wire);
             resent += 1;
         }
+        self.flush_outbox().await?;
         Ok(resent)
     }
 
-    /// Feeds one inbound datagram through the connection and answers what
-    /// it produced. Garbage the codec rejects is silence; a foreign
-    /// connection id is the connection's own `Stale` verdict.
-    async fn inbound(&mut self, wire: &[u8]) -> Result<()> {
+    /// Feeds one inbound datagram through the connection and queues the
+    /// answers it produced. Garbage the codec rejects is silence; a
+    /// foreign connection id is the connection's own `Stale` verdict. The
+    /// answers ride the outbox — the caller flushes them to the wire at
+    /// its next await point, so a cancelled pump leaves nothing stranded.
+    fn inbound(&mut self, wire: &[u8]) {
         let now = self.clock.now_us();
         let Ok(events) = self.connection.receive(wire, now) else {
-            return Ok(());
+            return;
         };
         // The cumulative ack pointer rides every ST_STATE header; retire
         // through it, then the ack event's selective extras.
@@ -644,8 +721,7 @@ impl UtpSocket {
             if packet.header.packet_type == PacketType::Syn
                 && self.connection.state() != ConnectionState::SynSent
             {
-                self.transmit_wire(&self.connection.state_packet(now).encode())
-                    .await?;
+                self.queue_wire(&self.connection.state_packet(now).encode());
             }
         }
         for event in events {
@@ -653,17 +729,14 @@ impl UtpSocket {
                 crate::utp::Incoming::Ack { acked } => self.resends.retire_seqs(&acked),
                 crate::utp::Incoming::Data { payload, .. } => {
                     self.pending.push_back(payload);
-                    self.transmit_wire(&self.connection.state_packet(now).encode())
-                        .await?;
+                    self.queue_wire(&self.connection.state_packet(now).encode());
                 }
                 crate::utp::Incoming::Buffered { .. } => {
-                    self.transmit_wire(&self.connection.state_packet(now).encode())
-                        .await?;
+                    self.queue_wire(&self.connection.state_packet(now).encode());
                 }
                 crate::utp::Incoming::Fin { .. } => {
                     self.fin_seen = true;
-                    self.transmit_wire(&self.connection.state_packet(now).encode())
-                        .await?;
+                    self.queue_wire(&self.connection.state_packet(now).encode());
                 }
                 crate::utp::Incoming::Reset => {
                     self.reset_seen = true;
@@ -672,23 +745,507 @@ impl UtpSocket {
                 crate::utp::Incoming::Stale => {}
             }
         }
-        Ok(())
     }
 
-    /// Puts one encoded datagram on the wire. The async send awaits the
-    /// socket's write readiness — a freshly registered socket reports
-    /// `WouldBlock` to the sync `try_send_to` until its readiness has
-    /// been probed once, and a silently dropped handshake SYN costs one
-    /// full RTO — so the wire never runs on try semantics. A momentarily
-    /// full buffer is still not an error: data packets are queued for
-    /// retransmission anyway, and the peer's retransmits re-trigger our
-    /// acks, so a dropped control packet self-heals.
-    async fn transmit_wire(&mut self, wire: &[u8]) -> Result<()> {
-        self.socket
-            .send_to(wire, self.peer)
-            .await
-            .map_err(Error::Io)?;
+    /// Queues one encoded datagram for the wire.
+    fn queue_wire(&mut self, wire: &[u8]) {
+        self.outbox.push_back(wire.to_vec());
+    }
+
+    /// Drains the outbox onto the wire: the head datagram pops only after
+    /// its `send_to` has completed, so a cancelled pump leaves it queued
+    /// — never lost, worst case re-sent once the caller resumes. The
+    /// async send awaits the socket's write readiness — a freshly
+    /// registered socket reports `WouldBlock` to the sync `try_send_to`
+    /// until its readiness has been probed once, and a silently dropped
+    /// handshake SYN costs one full RTO — so the wire never runs on try
+    /// semantics. A momentarily full buffer is still not an error: data
+    /// packets are queued for retransmission anyway, and the peer's
+    /// retransmits re-trigger our acks, so a dropped control packet
+    /// self-heals.
+    async fn flush_outbox(&mut self) -> Result<()> {
+        while let Some(wire) = self.outbox.front().cloned() {
+            self.socket
+                .send_to(&wire, self.peer)
+                .await
+                .map_err(Error::Io)?;
+            self.outbox.pop_front();
+        }
         Ok(())
+    }
+}
+
+/// How much outbound data the stream shell may queue ahead of the
+/// connection's window: `poll_write` queues what the caller hands it
+/// (peer-wire frames are bounded by [`crate::peer_wire::MAX_MESSAGE_LEN`])
+/// and the driver paces the queue through the window. One MiB absorbs a
+/// burst of block plans; past it, `poll_write` pends until the queue
+/// drains.
+const MAX_WRITE_BACKLOG_BYTES: usize = 1024 * 1024;
+
+/// How long one driver pass parks while the stream has business: queued
+/// writes to pace, datagrams the peer still owes acks for, a FIN still
+/// closing. Long enough to batch, short enough to keep the wire moving.
+const STREAM_PUMP_TICK: Duration = Duration::from_millis(10);
+
+/// How long one driver pass parks while the stream is completely idle:
+/// the driver sleeps instead of spinning, and the socket's own pump
+/// drains whatever arrived the moment work resumes.
+const STREAM_IDLE_TICK: Duration = Duration::from_millis(250);
+
+/// The lock expectation on the shell's shared core: the mutex guards plain
+/// queue state, and no await point ever holds it, so it is never poisoned.
+const CORE_LOCK: &str = "the uTP stream core lock is never poisoned";
+
+/// What the shell's halves ask the driver to do.
+#[derive(Debug)]
+enum StreamCmd {
+    /// Flush the write backlog, send the uTP `ST_FIN`, and park until the
+    /// peer acks it — the stream half of [`UtpSocket::close`].
+    Close,
+}
+
+/// The shared state the halves and the driver agree on: the byte queues
+/// and the wakers each `poll_*` parks on. One `std` mutex guards it, held
+/// only for the length of a copy.
+#[derive(Debug)]
+struct StreamCore {
+    local: Option<SocketAddr>,
+    peer: SocketAddr,
+    /// In-order payloads the pumps unlocked, not yet consumed by a read.
+    /// The peer's advertised window bounds what can be in flight, so the
+    /// protocol itself bounds this queue.
+    read_queue: VecDeque<Vec<u8>>,
+    /// The peer sent `ST_FIN` and every pending byte drained: reads past
+    /// the queue are EOF.
+    eof: bool,
+    /// The fatal verdict (a reset, a wire failure, an ack-silent peer):
+    /// every read, write, flush, and shutdown surfaces it.
+    error: Option<(io::ErrorKind, String)>,
+    /// Outbound bytes queued by `poll_write`, paced through the
+    /// connection's window by the driver.
+    write_backlog: VecDeque<Vec<u8>>,
+    backlog_bytes: usize,
+    /// `poll_shutdown` asked for the FIN.
+    closing: bool,
+    /// The FIN was acked: this side of the wire is done.
+    closed: bool,
+    read_waker: Option<Waker>,
+    write_waker: Option<Waker>,
+    flush_waker: Option<Waker>,
+    close_waker: Option<Waker>,
+}
+
+impl StreamCore {
+    /// Records the first fatal verdict and wakes every parked half — a
+    /// dead transport must release everything waiting on it.
+    fn record_error(&mut self, error: &Error) {
+        if self.error.is_none() {
+            let (kind, message) = match error {
+                Error::Io(io) => (io.kind(), io.to_string()),
+                other => (io::ErrorKind::ConnectionReset, other.to_string()),
+            };
+            self.error = Some((kind, message));
+        }
+        if let Some(waker) = self.read_waker.take() {
+            waker.wake();
+        }
+        if let Some(waker) = self.write_waker.take() {
+            waker.wake();
+        }
+        if let Some(waker) = self.flush_waker.take() {
+            waker.wake();
+        }
+        if let Some(waker) = self.close_waker.take() {
+            waker.wake();
+        }
+    }
+}
+
+fn lock(core: &Mutex<StreamCore>) -> std::sync::MutexGuard<'_, StreamCore> {
+    core.lock().expect(CORE_LOCK)
+}
+
+/// Advances the write backlog by the bytes one paced send accepted: whole
+/// chunks pop, a partially accepted chunk keeps its remainder at the head,
+/// and any progress wakes the writers parked on a full queue (plus the
+/// flushers parked on a non-empty one, which may have just emptied).
+fn advance_backlog(core: &Mutex<StreamCore>, mut accepted: usize) {
+    if accepted == 0 {
+        return;
+    }
+    let mut guard = lock(core);
+    while accepted > 0 {
+        let Some(front) = guard.write_backlog.front_mut() else {
+            break;
+        };
+        let front_len = front.len();
+        if accepted >= front_len {
+            accepted -= front_len;
+            guard.backlog_bytes -= front_len;
+            guard.write_backlog.pop_front();
+        } else {
+            front.drain(..accepted);
+            guard.backlog_bytes -= accepted;
+            accepted = 0;
+        }
+    }
+    if guard.write_backlog.is_empty() {
+        if let Some(waker) = guard.flush_waker.take() {
+            waker.wake();
+        }
+    }
+    if let Some(waker) = guard.write_waker.take() {
+        waker.wake();
+    }
+}
+
+/// The `tokio::io` shell over one [`UtpSocket`]: the `AsyncRead` +
+/// `AsyncWrite` adapter the peer-wire session reader
+/// ([`crate::session_stream::StreamSession::handshake`]) accepts directly,
+/// the way it accepts a `TcpStream` — `tokio::io::split` hands out the
+/// read/write halves, and `StreamSession::handshake` takes them.
+///
+/// The shell owns a driver task (spawned by [`UtpStream::new`], which must
+/// run inside a tokio runtime) that pumps the socket — paced sends through
+/// the connection's window, inbound passes, retransmits, and the FIN —
+/// while the halves only lock the queue state for the length of a copy.
+/// Every await point in the socket edge is cancel-safe (datagrams ride
+/// the outbox until their send completes), so the driver's pumps never
+/// strand a packet.
+///
+/// House rules, unchanged:
+///
+/// - Bounded memory: writes queue behind a one-MiB backlog, reads behind
+///   the protocol's own receive window; a full backlog pends `poll_write`
+///   instead of growing.
+/// - Backpressure is the protocol's: the driver paces the backlog through
+///   the connection's window, so a stalled peer paces the caller.
+/// - Adversarial peers are data, not crashes: a reset or an ack-silent
+///   peer surfaces as an [`io::ErrorKind::ConnectionReset`] read/write
+///   error, never a panic.
+///
+/// # Example
+///
+/// ```no_run
+/// # async fn demo(mut socket: magnetite_core::utp_socket::UtpSocket) -> tokio::io::Result<()> {
+/// use tokio::io::{AsyncReadExt, AsyncWriteExt};
+///
+/// let stream = magnetite_core::utp_socket::UtpStream::new(socket);
+/// let (mut read, mut write) = tokio::io::split(stream);
+/// write.write_all(b"peer-wire frames ride here").await?;
+/// write.flush().await?;
+/// write.shutdown().await?; // the uTP FIN, acked by the peer
+/// let mut buf = Vec::new();
+/// read.read_to_end(&mut buf).await?; // EOF when the peer's FIN lands
+/// # Ok(())
+/// # }
+/// ```
+pub struct UtpStream {
+    core: Arc<Mutex<StreamCore>>,
+    cmd_tx: mpsc::Sender<StreamCmd>,
+    /// A read that consumed part of a queued chunk: the rest is served on
+    /// the next `poll_read` before anything else, so every returned byte
+    /// counts exactly once.
+    remainder: Option<(Vec<u8>, usize)>,
+}
+
+impl UtpStream {
+    /// Wraps a connected [`UtpSocket`] in the stream shell and spawns its
+    /// driver. Must be called inside a tokio runtime (the same requirement
+    /// [`UtpSocket::connect`] already implies).
+    #[must_use]
+    pub fn new(socket: UtpSocket) -> Self {
+        let local = socket.local_addr().ok();
+        let peer = socket.peer_addr();
+        let core = Arc::new(Mutex::new(StreamCore {
+            local,
+            peer,
+            read_queue: VecDeque::new(),
+            eof: false,
+            error: None,
+            write_backlog: VecDeque::new(),
+            backlog_bytes: 0,
+            closing: false,
+            closed: false,
+            read_waker: None,
+            write_waker: None,
+            flush_waker: None,
+            close_waker: None,
+        }));
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        tokio::spawn(drive_stream(socket, cmd_rx, Arc::clone(&core)));
+        Self {
+            core,
+            cmd_tx,
+            remainder: None,
+        }
+    }
+
+    /// The local bound address (the port the OS picked for the
+    /// underlying [`UtpSocket`]).
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`] when the address was never resolved (the
+    /// socket failed to bind before the shell existed).
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        lock(&self.core).local.ok_or_else(|| {
+            Error::Io(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "the uTP stream has no local address",
+            ))
+        })
+    }
+
+    /// The pinned peer address.
+    #[must_use]
+    pub fn peer_addr(&self) -> SocketAddr {
+        lock(&self.core).peer
+    }
+}
+
+impl AsyncRead for UtpStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let mut core = lock(&this.core);
+        if let Some((kind, message)) = &core.error {
+            return Poll::Ready(Err(io::Error::new(*kind, message.clone())));
+        }
+        // Finish a partially consumed chunk before touching the queue:
+        // `read_exact` and friends rely on every returned byte counting.
+        if let Some((chunk, offset)) = &mut this.remainder {
+            let slice = &chunk[*offset..];
+            let n = slice.len().min(buf.remaining());
+            buf.put_slice(&slice[..n]);
+            *offset += n;
+            if *offset == chunk.len() {
+                this.remainder = None;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(chunk) = core.read_queue.pop_front() {
+            let n = chunk.len().min(buf.remaining());
+            buf.put_slice(&chunk[..n]);
+            if n < chunk.len() {
+                this.remainder = Some((chunk, n));
+            }
+            return Poll::Ready(Ok(()));
+        }
+        if core.eof {
+            // Every queued byte drained: the peer's FIN reads as EOF.
+            return Poll::Ready(Ok(()));
+        }
+        core.read_waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+impl AsyncWrite for UtpStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let mut core = lock(&this.core);
+        if let Some((kind, message)) = &core.error {
+            return Poll::Ready(Err(io::Error::new(*kind, message.clone())));
+        }
+        if core.closed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "the uTP stream's own half is closed",
+            )));
+        }
+        let space = MAX_WRITE_BACKLOG_BYTES.saturating_sub(core.backlog_bytes);
+        if space == 0 {
+            // The backlog is full: pend until the driver's paced sends
+            // open space (they wake this waker on any progress).
+            core.write_waker = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        let n = buf.len().min(space);
+        core.write_backlog.push_back(buf[..n].to_vec());
+        core.backlog_bytes += n;
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let mut core = lock(&this.core);
+        if let Some((kind, message)) = &core.error {
+            return Poll::Ready(Err(io::Error::new(*kind, message.clone())));
+        }
+        // Flush means queued bytes are handed to the transport: the
+        // backlog the driver paces through the window. Ack delivery is
+        // the connection's own bookkeeping, not this promise.
+        if core.write_backlog.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        core.flush_waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        // Everything queued goes on the wire before the FIN.
+        ready!(Pin::new(&mut *this).poll_flush(cx)?);
+        let mut core = lock(&this.core);
+        if let Some((kind, message)) = &core.error {
+            return Poll::Ready(Err(io::Error::new(*kind, message.clone())));
+        }
+        if core.closed {
+            return Poll::Ready(Ok(()));
+        }
+        core.closing = true;
+        match this.cmd_tx.try_send(StreamCmd::Close) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                // The command lane is momentarily full (the driver drains
+                // it every pass): retry on the next poll.
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "the uTP stream driver is gone",
+                )));
+            }
+        }
+        core.close_waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+/// The shell's driver: one task per stream, pumping the socket and
+/// shuttling bytes through the core's queues. Exits after the caller's
+/// FIN is acked and every half is dropped (the command channel closed),
+/// dropping the socket with it.
+async fn drive_stream(
+    mut socket: UtpSocket,
+    mut cmd_rx: mpsc::Receiver<StreamCmd>,
+    core: Arc<Mutex<StreamCore>>,
+) {
+    let mut eof_seen = false;
+    loop {
+        // Commands are drained without blocking: Close arms the teardown,
+        // and a channel whose senders are all dropped (the caller dropped
+        // the stream) winds the stream down the same way — flush, FIN,
+        // exit.
+        let mut channel_closed = false;
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(StreamCmd::Close) => lock(&core).closing = true,
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    channel_closed = true;
+                    lock(&core).closing = true;
+                    break;
+                }
+            }
+        }
+
+        // One paced write step: the backlog head goes through the
+        // connection's window (`send` also runs a retransmit pass, so an
+        // ack-silent peer's entries keep backing off).
+        let head = lock(&core).write_backlog.front().cloned();
+        if let Some(bytes) = head {
+            match socket.send(&bytes).await {
+                Ok(accepted) => advance_backlog(&core, accepted),
+                Err(error) => {
+                    lock(&core).record_error(&error);
+                    return;
+                }
+            }
+        }
+
+        // One inbound pass: drain the datagrams the wire holds, answer
+        // what the connection produced, retransmit what is due.
+        if let Err(error) = socket.tick().await {
+            lock(&core).record_error(&error);
+            return;
+        }
+
+        // Forward whatever the pumps unlocked, and notice the peer FIN.
+        if !eof_seen {
+            loop {
+                match socket.try_recv() {
+                    Ok(Some(chunk)) if chunk.is_empty() => {
+                        eof_seen = true;
+                        let mut guard = lock(&core);
+                        guard.eof = true;
+                        if let Some(waker) = guard.read_waker.take() {
+                            waker.wake();
+                        }
+                        break;
+                    }
+                    Ok(Some(chunk)) => {
+                        let mut guard = lock(&core);
+                        guard.read_queue.push_back(chunk);
+                        if let Some(waker) = guard.read_waker.take() {
+                            waker.wake();
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        lock(&core).record_error(&error);
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Teardown: once the backlog drains, send the FIN and park in
+        // `close` until the peer acks it.
+        let drained = lock(&core).backlog_bytes == 0;
+        let closing = lock(&core).closing;
+        let already_closed = lock(&core).closed;
+        if closing && drained && !already_closed {
+            if let Err(error) = socket.close().await {
+                lock(&core).record_error(&error);
+                return;
+            }
+            let mut guard = lock(&core);
+            guard.closed = true;
+            if let Some(waker) = guard.close_waker.take() {
+                waker.wake();
+            }
+        }
+
+        // The caller dropped every half and the FIN settled: exit, and
+        // the socket drops with the driver.
+        if channel_closed && lock(&core).closed {
+            return;
+        }
+
+        // Park between passes. Busy streams tick at the pump cadence;
+        // idle ones sleep — a command or the tick wakes the next pass,
+        // and cancelling either arm is side-effect-free (the socket's
+        // own pump is only ever driven to completion, never cancelled
+        // mid-flight).
+        let busy = lock(&core).backlog_bytes > 0
+            || lock(&core).closing
+            || socket.owed() > 0
+            || socket.stalled();
+        let tick = if busy {
+            STREAM_PUMP_TICK
+        } else {
+            STREAM_IDLE_TICK
+        };
+        let idle = tokio::time::sleep(tick);
+        tokio::pin!(idle);
+        tokio::select! {
+            cmd = cmd_rx.recv() => match cmd {
+                // `None` is the channel closing: every half dropped.
+                Some(StreamCmd::Close) | None => lock(&core).closing = true,
+            },
+            () = idle.as_mut() => {}
+        }
     }
 }
 
