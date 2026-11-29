@@ -88,5 +88,57 @@ fn bench_iterative_lookup(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_state_candidates, bench_iterative_lookup);
+/// The async half: one swarm announce, end to end, over loopback UDP —
+/// the `get_peers` token walk plus one `announce_peer` per responder.
+fn bench_swarm_announce(c: &mut Criterion) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("bench runtime");
+    // The same seed fan-out the lookup bench uses: 16 contacts, one live
+    // socket, so every round is a real datagram round-trip and every
+    // responder issues a token the announce can echo back.
+    let mut seed = DhtNode::bind(NodeId::from_bytes([0x11; 20]), Duration::from_millis(50))
+        .expect("seed binds");
+    let seed_addr = seed.local_addr().expect("seed addr");
+    for index in 0_u8..16 {
+        let mut bytes = [0_u8; 20];
+        bytes[0] = 0x20_u8.saturating_add(index);
+        seed.table_mut().insert(Contact {
+            id: NodeId::from_bytes(bytes),
+            addr: seed_addr,
+        });
+    }
+    // The seed serves until the bench process exits.
+    std::thread::spawn(move || {
+        loop {
+            let _ = seed.serve_once();
+        }
+    });
+
+    let session = runtime.block_on(async {
+        DhtSession::bind(SessionConfig::new(NodeId::from_bytes([0x42; 20])))
+            .await
+            .expect("session binds")
+    });
+    runtime
+        .block_on(session.bootstrap(&[seed_addr]))
+        .expect("bootstrap converges");
+    let info_hash = [0xAB_u8; 20];
+    c.bench_function("session/announce/17-candidates-alpha3", |b| {
+        b.to_async(&runtime).iter(|| async {
+            session
+                .announce(std::hint::black_box(&info_hash), 6_881)
+                .await
+                .expect("announce lands")
+        });
+    });
+}
+
+criterion_group!(
+    benches,
+    bench_state_candidates,
+    bench_iterative_lookup,
+    bench_swarm_announce
+);
 criterion_main!(benches);
