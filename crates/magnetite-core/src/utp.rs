@@ -352,7 +352,13 @@ pub enum ConnectionState {
 /// One inbound delivery, or the bookkeeping a datagram produced. A
 /// receive call yields the datagram's own event first, then anything the
 /// receive backlog unlocked.
+///
+/// The delivery set is the connection's report to its driver, and it
+/// grows with the transport (selective-ack acks and the backlog drain did
+/// already), so the enum is `#[non_exhaustive]` — match with a catch-all
+/// arm and treat a future delivery as bookkeeping data.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Incoming {
     /// In-order `ST_DATA` bytes, delivered to the caller.
     Data {
