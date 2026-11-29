@@ -96,7 +96,7 @@ harness = false
 
 # The utp bench stays runtime-free too: it measures the BEP 29 header
 # codec, selective-ack parsing, packetization pacing, and the in-order
-# receive path the future socket edge drives per datagram.
+# receive path the shipped socket edge (`utp_socket`) drives per datagram.
 [[bench]]
 name = "utp"
 harness = false
