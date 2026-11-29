@@ -1,6 +1,6 @@
 //! Benchmarks for the uTP hot paths: the fixed-header codec, the
-//! extension walk, and the send/receive bookkeeping the future socket
-//! edge drives per datagram.
+//! extension walk, and the send/receive bookkeeping the socket edge
+//! ([`magnetite_core::utp_socket`]) drives per datagram.
 
 use std::borrow::Cow;
 use std::hint::black_box;
