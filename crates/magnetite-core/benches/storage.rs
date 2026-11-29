@@ -10,6 +10,7 @@
 
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use magnetite_core::metainfo::{TorrentFile, TorrentInfo};
@@ -42,7 +43,7 @@ fn layout(file_count: u32, file_length: u64, piece_length: u64) -> TorrentInfo {
             })
             .collect(),
         piece_length,
-        pieces: vec![0_u8; 20 * usize::try_from(piece_count).unwrap_or(0)],
+        pieces: Arc::from(vec![0_u8; 20 * usize::try_from(piece_count).unwrap_or(0)]),
         private: false,
     }
 }
