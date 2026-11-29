@@ -63,6 +63,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use crate::downloader::{
     Availability, BLOCK_LEN, BlockAssembler, BlockPlan, PieceField, PieceStrategy,
@@ -389,6 +390,39 @@ pub struct SessionPump<'a> {
     rejected: Vec<u32>,
 }
 
+/// Assembles a pump from a ready verifier — the one part that differs
+/// between the borrowed ([`SessionPump::new`]) and the shared
+/// ([`SessionPump::from_shared`]) constructor; everything downstream is
+/// layout bookkeeping both paths share.
+fn build(
+    verifier: PieceVerifier<'_>,
+    piece_count: u32,
+    piece_length: u32,
+    total_length: u64,
+    max_buffered: u32,
+    pipeline_depth: u32,
+    strategy: PieceStrategy,
+) -> Result<SessionPump<'_>> {
+    let assembler = BlockAssembler::new(piece_count, piece_length, total_length, max_buffered)?;
+    let pipeline = RequestPipeline::new(pipeline_depth)?;
+    let availability = Availability::new(piece_count)?;
+    let ours = PieceField::new(piece_count)?;
+    let theirs = PieceField::new(piece_count)?;
+    Ok(SessionPump {
+        assembler,
+        verifier,
+        pipeline,
+        availability,
+        strategy,
+        ours,
+        theirs,
+        bitfield_seen: false,
+        ut_pex_id: None,
+        served: BTreeMap::new(),
+        rejected: Vec::new(),
+    })
+}
+
 impl<'a> SessionPump<'a> {
     /// A pump for one peer on a torrent of `piece_count` pieces (every
     /// piece but the last `piece_length` bytes long, ending at
@@ -409,25 +443,50 @@ impl<'a> SessionPump<'a> {
         pipeline_depth: u32,
         strategy: PieceStrategy,
     ) -> Result<Self> {
-        let assembler = BlockAssembler::new(piece_count, piece_length, total_length, max_buffered)?;
         let verifier = PieceVerifier::new(pieces, piece_count)?;
-        let pipeline = RequestPipeline::new(pipeline_depth)?;
-        let availability = Availability::new(piece_count)?;
-        let ours = PieceField::new(piece_count)?;
-        let theirs = PieceField::new(piece_count)?;
-        Ok(Self {
-            assembler,
+        build(
             verifier,
-            pipeline,
-            availability,
+            piece_count,
+            piece_length,
+            total_length,
+            max_buffered,
+            pipeline_depth,
             strategy,
-            ours,
-            theirs,
-            bitfield_seen: false,
-            ut_pex_id: None,
-            served: BTreeMap::new(),
-            rejected: Vec::new(),
-        })
+        )
+    }
+
+    /// The shared-digests twin of [`SessionPump::new`] — the pump side of
+    /// the plan's `Arc<[u8]>` piece-sharing pass (`ARCHITECTURE.md` §7):
+    /// `digests` (see [`crate::metainfo::MetaInfo::digest_table`]) is
+    /// adopted by reference count, zero copies, so the pump owns its
+    /// verifier's digest table instead of borrowing from the metainfo. The
+    /// returned `SessionPump<'static>` moves across threads and tasks with
+    /// no metainfo borrow in sight, and several pumps of one swarm share
+    /// the single allocation their parse built.
+    ///
+    /// # Errors
+    /// Returns [`Error::Download`] under exactly the same guards as
+    /// [`SessionPump::new`] (see [`BlockAssembler::new`],
+    /// [`PieceVerifier::from_shared`], [`RequestPipeline::new`]).
+    pub fn from_shared(
+        digests: Arc<[u8]>,
+        piece_count: u32,
+        piece_length: u32,
+        total_length: u64,
+        max_buffered: u32,
+        pipeline_depth: u32,
+        strategy: PieceStrategy,
+    ) -> Result<SessionPump<'static>> {
+        let verifier = PieceVerifier::from_shared(digests, piece_count)?;
+        build(
+            verifier,
+            piece_count,
+            piece_length,
+            total_length,
+            max_buffered,
+            pipeline_depth,
+            strategy,
+        )
     }
 
     /// Routes one decoded wire message into the session.
@@ -935,6 +994,7 @@ impl<'a> SessionPump<'a> {
 mod tests {
     use std::borrow::Cow;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+    use std::sync::Arc;
 
     use crate::pex::PexFlags;
 
@@ -1360,6 +1420,82 @@ mod tests {
         assert!(pump.pipeline().is_empty());
         // The completed torrent offers nothing new.
         assert!(pump.next_request().unwrap().is_none());
+    }
+
+    /// The shared-digests constructor — the plan's piece-sharing pass
+    /// (`ARCHITECTURE.md` §7's "open M1 optimization target"): two pumps of
+    /// one swarm adopt the same `Arc<[u8]>` table — zero digest copies, no
+    /// borrow tying either pump to a metainfo — and each still drives the
+    /// full download to completion.
+    #[test]
+    fn from_shared_pumps_share_one_digest_table_and_complete() {
+        let pieces = vec![piece_bytes(0, 128), piece_bytes(1, 128)];
+        let digests: Arc<[u8]> = hashes_for(&pieces).into();
+        let mut peer_a = SessionPump::from_shared(
+            Arc::clone(&digests),
+            2,
+            128,
+            256,
+            8,
+            MAX_PIPELINE_DEPTH,
+            PieceStrategy::Sequential,
+        )
+        .unwrap();
+        let mut peer_b = SessionPump::from_shared(
+            digests,
+            2,
+            128,
+            256,
+            8,
+            MAX_PIPELINE_DEPTH,
+            PieceStrategy::RarestFirst,
+        )
+        .unwrap();
+        let wire = full_bitfield(2);
+        for pump in [&mut peer_a, &mut peer_b] {
+            let event = pump
+                .handle_message(&Message::Bitfield(Cow::Borrowed(&wire)))
+                .unwrap();
+            assert_eq!(event, SessionEvent::PeerBitfield { have_count: 2 });
+            while let Some(plan) = pump.next_request().unwrap() {
+                let event = pump.handle_message(&serve(&pieces, &plan)).unwrap();
+                assert!(matches!(event, SessionEvent::PieceVerified { .. }));
+            }
+            assert_eq!(pump.verified_count(), 2);
+            assert!(pump.is_complete());
+        }
+    }
+
+    /// The shared constructor re-arms every layout guard the borrowed one
+    /// does: inconsistent digests or a bad pipeline depth are the same
+    /// typed errors.
+    #[test]
+    fn from_shared_pump_rejects_the_same_bad_shapes() {
+        let err = SessionPump::from_shared(
+            Arc::from(Vec::<u8>::new()),
+            0,
+            128,
+            0,
+            8,
+            8,
+            PieceStrategy::Sequential,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("at least one piece"));
+        let err = SessionPump::from_shared(
+            Arc::from(vec![0_u8; 40]),
+            3,
+            128,
+            384,
+            8,
+            MAX_PIPELINE_DEPTH,
+            PieceStrategy::Sequential,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("carries 2 digests, the torrent has 3")
+        );
     }
 
     #[test]
