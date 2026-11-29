@@ -350,8 +350,17 @@ impl DhtState {
             QueryArgs::AnnouncePeer { .. } => {
                 self.answer_announce(transaction_id, contact, args, from)
             }
-            // Handled by the `unknown` branch above.
-            QueryArgs::Unknown => Ok((ServedEvent::Timeout, None)),
+            // Unreachable — the `unknown` branch above answers
+            // `QueryArgs::Unknown` with KRPC 203 before the dispatch gets
+            // here — but the arm stays total, and reports the *malformed*
+            // verdict rather than a phantom `Timeout` if the invariant
+            // above ever drifts.
+            QueryArgs::Unknown => Ok((
+                ServedEvent::Malformed {
+                    reason: "unknown arguments reached the dispatch".into(),
+                },
+                None,
+            )),
         }
     }
 
