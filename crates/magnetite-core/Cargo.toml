@@ -45,6 +45,11 @@ tracing-subscriber = { workspace = true }
 # off by default so the core stays runtime-free and embedders who only need
 # the codec/bookkeeping pay nothing for `tokio`.
 stream = ["dep:tokio"]
+# `utp-socket` adds the `tokio` UDP edge that drives the runtime-free
+# [`crate::utp::Connection`] over a real datagram socket — the transport
+# half of the M2 row's "uTP (BEP 29)" leg. It is off by default so the
+# core stays runtime-free, mirroring the `stream` feature.
+utp-socket = ["dep:tokio"]
 
 [[bench]]
 name = "codec"
@@ -99,6 +104,19 @@ harness = false
 name = "session_stream"
 harness = false
 required-features = ["stream"]
+
+# The uTP socket bench needs `tokio`, so it is gated behind the `utp-socket`
+# feature: the default `cargo bench` run (no features) stays runtime-free.
+[[bench]]
+name = "utp_socket"
+harness = false
+required-features = ["utp-socket"]
+
+# The uTP socket example needs `tokio`'s net + rt, so it is gated behind
+# the `utp-socket` feature.
+[[example]]
+name = "utp_socket_pair"
+required-features = ["utp-socket"]
 
 # The stream-session example needs `tokio`'s net + rt, so it is gated behind
 # the `stream` feature.
