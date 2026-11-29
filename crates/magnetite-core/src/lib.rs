@@ -17,8 +17,9 @@
 //! `ut_pex`) that gossips swarm rosters between pumps, the runtime-free
 //! uTP transport seam (BEP 29) that sequences packets and paces windows
 //! without a socket, the [`storage`] seam where verified piece bytes live,
-//! and, behind the `stream` feature, the `tokio` I/O edge that turns that
-//! runtime-free pump into a real async connection.
+//! and, behind the `stream` and `utp-socket` features, the `tokio` I/O
+//! edges that turn those runtime-free seams into real connections: the
+//! stream session's TCP reader and the uTP transport's UDP socket edge.
 //!
 //! ## Design contract
 //!
@@ -51,6 +52,8 @@ pub mod session_stream;
 pub mod storage;
 pub mod tracker;
 pub mod utp;
+#[cfg(feature = "utp-socket")]
+pub mod utp_socket;
 pub mod verify;
 
 pub use error::{Error, Result};
