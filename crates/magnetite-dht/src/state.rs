@@ -254,8 +254,9 @@ impl DhtState {
     /// encoded in the slot, everything else is encoded once on the way out.
     ///
     /// # Errors
-    /// Returns the taxonomy's [`Error`] only when the reply datagram
-    /// cannot be encoded — every protocol outcome is an [`ServedEvent`].
+    /// Returns the taxonomy's `magnetite_core::Error` only when the reply
+    /// datagram cannot be encoded — every protocol outcome is an
+    /// [`ServedEvent`].
     pub fn answer_query(
         &mut self,
         transaction_id: &[u8],
