@@ -86,6 +86,9 @@ fn summarize(events: &[magnetite_core::utp::Incoming]) -> String {
             magnetite_core::utp::Incoming::Fin { seq_nr } => format!("fin seq {seq_nr}"),
             magnetite_core::utp::Incoming::Reset => "reset".to_string(),
             magnetite_core::utp::Incoming::Stale => "stale".to_string(),
+            // The delivery set is `#[non_exhaustive]`: future transports
+            // land as data in this arm, never as a compile break.
+            other => format!("{other:?}"),
         })
         .collect::<Vec<_>>()
         .join(", ")
