@@ -23,6 +23,12 @@
 //!   reply's contacts back into the candidate set until the closest
 //!   responders are exhausted. [`DhtSession::peers_for`] reuses the same
 //!   rounds with `get_peers` to drain swarm endpoints.
+//! - **Swarm announce**: [`DhtSession::announce`] completes the BEP 5 loop
+//!   the blocking [`crate::node::DhtNode::announce_peer`] starts: the same
+//!   `get_peers` rounds collect every responder's announce token, and the
+//!   `announce_peer` queries echo them back so the swarm's peer stores list
+//!   this endpoint. The claim's outcome is data
+//!   ([`AnnounceOutcome`]): per-responder failures are logged, never fatal.
 //! - **Bootstrap**: [`DhtSession::bootstrap`] pings the seeds (recording
 //!   every answerer), runs the self-lookup that fills the table from the
 //!   seeds' neighbors, and marks the contacted buckets fresh.
@@ -118,6 +124,8 @@ pub struct SessionStats {
     pub lookups_run: u64,
     /// Refresh cycles run (the internal task's included).
     pub refresh_cycles: u64,
+    /// Swarm announces run through [`DhtSession::announce`].
+    pub announces_run: u64,
 }
 
 /// The reply a waiting client transaction receives: either the response it
@@ -142,6 +150,28 @@ struct Counters {
     malformed_dropped: AtomicU64,
     lookups_run: AtomicU64,
     refresh_cycles: AtomicU64,
+    announces_run: AtomicU64,
+}
+
+/// What one [`DhtSession::announce`] produced: the claim's per-responder
+/// verdicts as data, the way every edge of the stack reports the swarm.
+///
+/// Per-responder failures live in [`AnnounceOutcome::missed`] — a timeout,
+/// a KRPC error reply (a bad token comes back as KRPC 203), or a socket
+/// hiccup — because one dead responder must never sink the announce; the
+/// method only errors when *no* node responded to the token walk at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnounceOutcome {
+    /// The swarm the announce claimed.
+    pub info_hash: [u8; 20],
+    /// The nodes that answered the `announce_peer` with a plain response —
+    /// their peer stores now list this endpoint, and a later `get_peers`
+    /// returns it to whoever asks.
+    pub accepted: Vec<Contact>,
+    /// The nodes that issued a token but whose announce did not land:
+    /// timeouts, KRPC error replies, socket failures — data, logged at
+    /// debug, never fatal.
+    pub missed: Vec<Contact>,
 }
 
 /// The state, socket, and in-flight transaction registry every internal
@@ -246,6 +276,7 @@ impl DhtSession {
             malformed_dropped: counters.malformed_dropped.load(Ordering::Relaxed),
             lookups_run: counters.lookups_run.load(Ordering::Relaxed),
             refresh_cycles: counters.refresh_cycles.load(Ordering::Relaxed),
+            announces_run: counters.announces_run.load(Ordering::Relaxed),
         }
     }
 
@@ -312,13 +343,13 @@ impl DhtSession {
     /// failure is data.
     #[tracing::instrument(level = "debug", skip(self), fields(target = %target))]
     pub async fn lookup(&self, target: NodeId) -> Result<Vec<Contact>> {
-        let (responded, _) = self.iterative_lookup(LookupQuery::Neighbors(target)).await;
-        if responded.is_empty() {
+        let walk = self.iterative_lookup(LookupQuery::Neighbors(target)).await;
+        if walk.responded.is_empty() {
             return Err(Error::Dht(format!(
                 "the lookup for {target} found no responding node"
             )));
         }
-        Ok(responded)
+        Ok(walk.responded)
     }
 
     /// The iterative `get_peers` lookup for one swarm: the same
@@ -330,14 +361,73 @@ impl DhtSession {
     /// answered nodes is `Ok(vec![])`.
     #[tracing::instrument(level = "debug", skip(self))]
     pub async fn peers_for(&self, info_hash: &[u8; 20]) -> Result<Vec<SocketAddr>> {
-        let (responded, peers) = self.iterative_lookup(LookupQuery::Swarm(*info_hash)).await;
-        if responded.is_empty() {
+        let walk = self.iterative_lookup(LookupQuery::Swarm(*info_hash)).await;
+        if walk.responded.is_empty() {
             return Err(Error::Dht(format!(
                 "the get_peers lookup for {} found no responding node",
                 NodeId::from_bytes(*info_hash)
             )));
         }
-        Ok(peers.into_iter().collect())
+        Ok(walk.peers.into_iter().collect())
+    }
+
+    /// The swarm announce the plan's BEP 5 loop ends with: an iterative
+    /// `get_peers` walk collects every responder's announce token (the same
+    /// alpha-concurrent rounds [`DhtSession::peers_for`] drives), then an
+    /// `announce_peer` query echoes each token back, claiming `port` as
+    /// this endpoint's port for the swarm. A node that answered the walk
+    /// but issued no token is skipped as data — the wire's non-compliant
+    /// minority — and every announce failure is [`AnnounceOutcome::missed`],
+    /// never fatal; the method errors only when no node responded at all.
+    ///
+    /// The claim is explicit-port (`implied_port` false), matching
+    /// [`crate::node::DhtNode::announce_peer`]: the DHT socket's ephemeral
+    /// port is not the torrent listen port.
+    ///
+    /// # Errors
+    /// Returns [`Error::Dht`] when the token walk found no responding
+    /// node; per-responder announce failures are outcome data.
+    #[tracing::instrument(level = "debug", skip(self), fields(info_hash = %NodeId::from_bytes(*info_hash), port))]
+    pub async fn announce(&self, info_hash: &[u8; 20], port: u16) -> Result<AnnounceOutcome> {
+        self.inner
+            .counters
+            .announces_run
+            .fetch_add(1, Ordering::Relaxed);
+        let walk = self.iterative_lookup(LookupQuery::Swarm(*info_hash)).await;
+        if walk.responded.is_empty() {
+            return Err(Error::Dht(format!(
+                "the announce for {} found no responding node",
+                NodeId::from_bytes(*info_hash)
+            )));
+        }
+        let mut outcome = AnnounceOutcome {
+            info_hash: *info_hash,
+            accepted: Vec::new(),
+            missed: Vec::new(),
+        };
+        let self_id = self.self_id();
+        for (contact, token) in walk.tokens {
+            let transaction_id = next_transaction_id().to_vec();
+            let query = Message::Query {
+                transaction_id: std::borrow::Cow::Owned(transaction_id),
+                method: Method::AnnouncePeer,
+                args: QueryArgs::AnnouncePeer {
+                    id: self_id,
+                    info_hash: *info_hash,
+                    port,
+                    token,
+                    implied_port: false,
+                },
+            };
+            match transact(&self.inner, query, contact.addr).await {
+                Ok(_) => outcome.accepted.push(contact),
+                Err(err) => {
+                    tracing::debug!(%err, addr = %contact.addr, "the announce_peer did not land");
+                    outcome.missed.push(contact);
+                }
+            }
+        }
+        Ok(outcome)
     }
 
     /// One refresh cycle: probe up to `refresh_batch` stale buckets with an
@@ -375,9 +465,11 @@ impl DhtSession {
 
     /// The one iterative-lookup loop both entry points share: `alpha`
     /// concurrent rounds, replies feeding the candidate pool, per-round
-    /// bookkeeping in `responded` (the closest responders) and `peers`
-    /// (the swarm endpoints `get_peers` rounds collect).
-    async fn iterative_lookup(&self, query: LookupQuery) -> (Vec<Contact>, BTreeSet<SocketAddr>) {
+    /// bookkeeping in `responded` (the closest responders), `peers` (the
+    /// swarm endpoints `get_peers` rounds collect), and `tokens` (each
+    /// responder's announce token, the pair the swarm announce echoes
+    /// back).
+    async fn iterative_lookup(&self, query: LookupQuery) -> LookupWalk {
         self.inner
             .counters
             .lookups_run
@@ -389,6 +481,7 @@ impl DhtSession {
         let mut queried: HashSet<NodeId> = HashSet::new();
         let mut responded: Vec<Contact> = Vec::new();
         let mut peers: BTreeSet<SocketAddr> = BTreeSet::new();
+        let mut tokens: Vec<(Contact, Vec<u8>)> = Vec::new();
         loop {
             sort_candidates(&mut candidates, &target);
             let batch: Vec<Contact> = candidates
@@ -411,10 +504,16 @@ impl DhtSession {
                 // A timeout, a KRPC error, or a dead task: the candidate is
                 // marked queried and simply drops out of the walk.
                 if let Ok(Ok(response)) = handle.await {
-                    responded.push(Contact {
+                    let answerer = Contact {
                         id: response.id,
                         addr: contact.addr,
-                    });
+                    };
+                    responded.push(answerer.clone());
+                    // The announce token rides the `get_peers` reply; the
+                    // swarm announce echoes it back verbatim.
+                    if let Some(token) = &response.token {
+                        tokens.push((answerer, token.clone().into_owned()));
+                    }
                     absorb_reply(&response, &mut peers, &mut candidates, &mut seen, self_id);
                 }
             }
@@ -425,7 +524,11 @@ impl DhtSession {
         }
         sort_candidates(&mut responded, &target);
         responded.truncate(KBUCKET_SIZE);
-        (responded, peers)
+        LookupWalk {
+            responded,
+            peers,
+            tokens,
+        }
     }
 
     /// The lookup's starting candidate set: the table's closest contacts
@@ -433,6 +536,19 @@ impl DhtSession {
     fn starting_candidates(&self, target: &NodeId) -> Vec<Contact> {
         lock_state(&self.inner.state).candidates_for(target, &[], KBUCKET_SIZE)
     }
+}
+
+/// What one iterative-lookup walk produced: the closest responders, the
+/// swarm endpoints their replies carried, and the announce tokens they
+/// issued — the raw material `lookup`, `peers_for`, and `announce` each
+/// pick their result from.
+struct LookupWalk {
+    /// The closest responders (XOR-ranked, capped at `KBUCKET_SIZE`).
+    responded: Vec<Contact>,
+    /// Swarm endpoints collected from `values`/`values6`, deduplicated.
+    peers: BTreeSet<SocketAddr>,
+    /// Each responder's announce token, paired with its contact.
+    tokens: Vec<(Contact, Vec<u8>)>,
 }
 
 /// Which query an iterative lookup drives: `find_node` for the closest
