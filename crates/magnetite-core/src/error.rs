@@ -38,8 +38,46 @@ pub enum BencodeErrorKind {
 /// Every variant carries a stable `miette` diagnostic code and actionable
 /// help text, so embedders can render `miette` reports (or surface the
 /// `help` strings in their own UIs) without parsing prose.
+///
+/// ## Forward compatibility
+///
+/// This enum is the seam every edge of the stack reports through, and it
+/// *grows with the stack*: the last two drops each added variants (`Dht`,
+/// then `Pex` and `Utp`) as new subsystems shipped. The **M4** row of
+/// `ARCHITECTURE.md` §9 — *"Library API hardening, fuzzing in CI
+/// (`cargo-fuzz`), semver checks"* — makes that growth safe for
+/// consumers: the enum is `#[non_exhaustive]`, so a variant a future drop
+/// adds lands as data in an existing catch-all arm instead of a compile
+/// error in a consumer's build. The pin is compile-enforced — an
+/// exhaustive `match` from outside this crate must be refused:
+///
+/// ```compile_fail
+/// use magnetite_core::error::Error;
+///
+/// # let err: Error = Error::Download("piece out of range".into());
+/// // No catch-all arm: exhaustively matching a `#[non_exhaustive]` enum
+/// // from outside the defining crate is a compile error (E0004).
+/// match err {
+///     Error::Bencode { .. } => (),
+///     Error::Metainfo(_) => (),
+///     Error::InfoHash(_) => (),
+///     Error::Magnet(_) => (),
+///     Error::Tracker(_) => (),
+///     Error::Peer(_) => (),
+///     Error::Download(_) => (),
+///     Error::Dht(_) => (),
+///     Error::Pex(_) => (),
+///     Error::Utp(_) => (),
+///     Error::Io(_) => (),
+/// }
+/// ```
+///
+/// Grammar-pinned enums ([`BencodeErrorKind`] and the bencode `Value`)
+/// stay exhaustive-matchable on purpose: the BEP 3 grammar, not the
+/// ecosystem, decides their variant set.
 #[derive(Debug, thiserror::Error, miette::Diagnostic)]
 #[diagnostic()]
+#[non_exhaustive]
 pub enum Error {
     /// A bencode decoding failure, with the byte offset where it occurred.
     #[error("invalid bencode at byte {offset}: {kind}")]
