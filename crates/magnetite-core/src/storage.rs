@@ -39,7 +39,7 @@
 //!
 //! Backends for real deployments beyond these — resume journals, remote
 //! object stores — implement the same four methods and drop straight into
-//! the stream session's `session_stream::SessionStream::step_with_storage`;
+//! the stream session's `session_stream::StreamSession::step_with_storage`;
 //! nothing else in the stack changes.
 
 use std::collections::{BTreeMap, BTreeSet};
