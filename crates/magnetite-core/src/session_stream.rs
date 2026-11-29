@@ -70,7 +70,13 @@ const MAX_READ_BUFFER: usize = crate::peer_wire::MAX_MESSAGE_LEN + 4;
 /// full read→route→drain cycle produced nothing the caller must act on
 /// (a `KeepAlive`, an `Interested`, a duplicate `Have`): the session is
 /// ready for the next [`StreamSession::step`].
+///
+/// The event set grows with the session's steps (the storage-backed and
+/// endgame twins each added one), so the enum is `#[non_exhaustive]` —
+/// match with a catch-all arm so a future step kind is data to log, not
+/// a compile error.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum StepEvent {
     /// One full pump cycle: a frame was read, routed through
     /// [`SessionPump::handle_message`], and any outbound plan the pump
