@@ -37,6 +37,14 @@
 //! - Errors are typed ([`Error`]) and carry byte offsets where relevant,
 //!   plus stable diagnostic codes and actionable help text via
 //!   `miette::Diagnostic`.
+//! - Forward compatibility (the M4 hardening seam): public enums whose
+//!   variant sets track the ecosystem — the [`Error`] taxonomy, the wire
+//!   `Message`, the session/serve/step events, [`downloader::PieceStrategy`],
+//!   and uTP's `Incoming` — are `#[non_exhaustive]`. Consumers match with a
+//!   catch-all arm, so a variant a future drop adds is data to handle, not
+//!   a compile break. Grammar-pinned enums (the bencode `Value`,
+//!   `BencodeErrorKind`, `TorrentInfo`, the tracker `Event`, uTP's
+//!   `PacketType`/`ConnectionState`) stay exhaustive-matchable on purpose.
 //!
 //! See `ARCHITECTURE.md` in the repository for the full design.
 
