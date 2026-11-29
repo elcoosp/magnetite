@@ -33,7 +33,13 @@ use crate::table::{InsertOutcome, KBUCKET_SIZE, RoutingTable};
 
 /// What one served datagram turned into, for callers that log, test, or
 /// drive swarm logic off the answers their node gave.
+///
+/// The answered-method set tracks [`crate::krpc::Method`], so the enum is
+/// `#[non_exhaustive]` (the M4 hardening seam): a method a future drop
+/// learns to answer lands as data in callers' catch-all arms, never a
+/// compile break.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ServedEvent {
     /// A `ping` was answered; the sender is now a table contact.
     Pinged {
