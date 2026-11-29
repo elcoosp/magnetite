@@ -27,11 +27,9 @@
 //! let (piece_count, piece_length) = (12_u32, 262_144_u32);
 //! let total = u64::from(piece_count) * u64::from(piece_length);
 //! let mut assembler = BlockAssembler::new(piece_count, piece_length, total, 8)?;
-//! let hashes = match &meta.info {
-//!     magnetite_core::metainfo::TorrentInfo::Single { pieces, .. }
-//!     | magnetite_core::metainfo::TorrentInfo::Multi { pieces, .. } => pieces.as_slice(),
-//! };
-//! let mut verifier = PieceVerifier::new(hashes, piece_count)?;
+//! // The digest table is the metainfo's own shared allocation: the
+//! // verifier adopts it by reference count, zero copies.
+//! let mut verifier = PieceVerifier::from_shared(meta.digest_table(), piece_count)?;
 //!
 //! // Per incoming wire message, the pump:
 //! # route(&msg)?;
@@ -53,11 +51,17 @@
 //!   already-verified piece indexes, a hash slice that is not a multiple of
 //!   20 bytes, a count mismatch against the metainfo) are typed
 //!   [`Error::Download`] values. Nothing panics.
-//! - Byte strings stay borrowed: the expected digests are borrowed from the
-//!   caller's metainfo (`PieceVerifier<'a>`), exactly like the decoder's
-//!   `Cow` values — the verifier copies nothing.
+//! - Byte strings stay un-copied: the expected digests are either borrowed
+//!   from the caller's metainfo (`PieceVerifier::new`, the zero-copy
+//!   default, exactly like the decoder's `Cow` values) or adopted by
+//!   reference count from the metainfo's own `Arc<[u8]>` table
+//!   (`PieceVerifier::from_shared` — the plan's piece-sharing pass,
+//!   `ARCHITECTURE.md` §7 — whose owning `PieceVerifier<'static>` moves
+//!   across threads and tasks with no metainfo borrow in sight).
 //! - The module is runtime-free and adds no dependencies; `sha1` is already
 //!   in the tree for the infohash.
+
+use std::sync::Arc;
 
 use sha1::{Digest, Sha1};
 
@@ -67,13 +71,37 @@ use crate::error::{Error, Result};
 /// Byte length of one SHA-1 entry inside the metainfo `pieces` field.
 pub const PIECE_HASH_LEN: usize = 20;
 
+/// The expected digest table: borrowed from the caller's metainfo, or
+/// shared by reference count when the verifier owns it.
+#[derive(Debug)]
+enum Digests<'a> {
+    /// Borrowed straight out of a `TorrentInfo` — zero copies, the default
+    /// [`PieceVerifier::new`] path.
+    Borrowed(&'a [u8]),
+    /// The metainfo's own shared table ([`crate::metainfo::MetaInfo::digest_table`]):
+    /// [`PieceVerifier::from_shared`] adopts it with no copies, so an
+    /// owning verifier can move across threads and tasks.
+    Shared(Arc<[u8]>),
+}
+
+impl Digests<'_> {
+    /// The raw concatenated digests, however they are held.
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Digests::Borrowed(slice) => slice,
+            Digests::Shared(table) => table,
+        }
+    }
+}
+
 /// Verifies assembled pieces against the torrent's per-piece SHA-1 hashes.
 ///
-/// The expected digests come straight from the metainfo `pieces` field,
-/// borrowed for `'a`. Piece shape — how long each piece is, and which
-/// blocks tile it — stays the [`crate::downloader::BlockAssembler`]'s
-/// contract: a piece of the wrong length simply hashes to the wrong digest
-/// and verifies as `Ok(false)`.
+/// The expected digests come straight from the metainfo `pieces` field —
+/// borrowed for `'a` ([`PieceVerifier::new`]) or shared by reference count
+/// ([`PieceVerifier::from_shared`]). Piece shape — how long each piece is,
+/// and which blocks tile it — stays the
+/// [`crate::downloader::BlockAssembler`]'s contract: a piece of the wrong
+/// length simply hashes to the wrong digest and verifies as `Ok(false)`.
 ///
 /// A successful verdict marks the piece verified; a mismatch marks nothing
 /// and leaves the piece retryable, mirroring how a session re-requests the
@@ -82,13 +110,14 @@ pub const PIECE_HASH_LEN: usize = 20;
 #[derive(Debug)]
 pub struct PieceVerifier<'a> {
     piece_count: u32,
-    expected: &'a [u8],
+    expected: Digests<'a>,
     verified: PieceField,
 }
 
 impl<'a> PieceVerifier<'a> {
     /// A verifier for `piece_count` pieces, judging against the
     /// concatenated 20-byte SHA-1 digests of the metainfo `pieces` field.
+    /// The slice stays borrowed — zero copies.
     ///
     /// # Errors
     /// Returns [`Error::Download`] when `piece_count` is zero or exceeds
@@ -96,25 +125,52 @@ impl<'a> PieceVerifier<'a> {
     /// [`PIECE_HASH_LEN`] bytes, or the digests do not number exactly
     /// `piece_count`.
     pub fn new(pieces: &'a [u8], piece_count: u32) -> Result<Self> {
-        // Re-arms the shared 1..=MAX_PIECES guard on the verified field.
-        let verified = PieceField::new(piece_count)?;
-        if pieces.len() % PIECE_HASH_LEN != 0 {
+        Self::validate(pieces, piece_count)?;
+        Ok(Self {
+            piece_count,
+            expected: Digests::Borrowed(pieces),
+            verified: PieceField::new(piece_count)?,
+        })
+    }
+
+    /// A verifier that owns the metainfo's shared digest table: `digests`
+    /// (see [`crate::metainfo::MetaInfo::digest_table`]) is adopted by
+    /// reference count — zero copies — so the returned
+    /// `PieceVerifier<'static>` moves across threads and tasks without
+    /// keeping the metainfo alive. This is the verifier side of the plan's
+    /// `Arc<[u8]>` piece-sharing pass (`ARCHITECTURE.md` §7).
+    ///
+    /// # Errors
+    /// Returns [`Error::Download`] under exactly the same guards as
+    /// [`PieceVerifier::new`]: a zero or over-`[MAX_PIECES]` piece count,
+    /// a slice that is not a multiple of [`PIECE_HASH_LEN`], or a digest
+    /// count that disagrees with `piece_count`.
+    ///
+    /// [`MAX_PIECES`]: crate::downloader::MAX_PIECES
+    pub fn from_shared(digests: Arc<[u8]>, piece_count: u32) -> Result<PieceVerifier<'static>> {
+        Self::validate(&digests, piece_count)?;
+        Ok(PieceVerifier {
+            piece_count,
+            expected: Digests::Shared(digests),
+            verified: PieceField::new(piece_count)?,
+        })
+    }
+
+    /// The shape guards both constructors enforce, in the same order.
+    fn validate(expected: &[u8], piece_count: u32) -> Result<()> {
+        if expected.len() % PIECE_HASH_LEN != 0 {
             return Err(Error::Download(format!(
                 "pieces is {} bytes, not a multiple of {PIECE_HASH_LEN}",
-                pieces.len()
+                expected.len()
             )));
         }
-        let carried = pieces.len() / PIECE_HASH_LEN;
+        let carried = expected.len() / PIECE_HASH_LEN;
         if carried != piece_count as usize {
             return Err(Error::Download(format!(
                 "pieces carries {carried} digests, the torrent has {piece_count} pieces"
             )));
         }
-        Ok(Self {
-            piece_count,
-            expected: pieces,
-            verified,
-        })
+        Ok(())
     }
 
     /// The piece count this verifier judges.
@@ -127,10 +183,10 @@ impl<'a> PieceVerifier<'a> {
     ///
     /// # Errors
     /// Returns [`Error::Download`] when `index` is out of range.
-    pub fn expected_hash(&self, index: u32) -> Result<&'a [u8]> {
+    pub fn expected_hash(&self, index: u32) -> Result<&[u8]> {
         self.check_range(index)?;
         let start = index as usize * PIECE_HASH_LEN;
-        Ok(&self.expected[start..start + PIECE_HASH_LEN])
+        Ok(&self.expected.as_slice()[start..start + PIECE_HASH_LEN])
     }
 
     /// Judges one assembled piece: `Ok(true)` when its SHA-1 matches the
@@ -191,6 +247,8 @@ impl<'a> PieceVerifier<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::downloader::BlockAssembler;
 
@@ -336,5 +394,69 @@ mod tests {
         assert_eq!(assembler.pieces_completed(), 2);
         assert!(verifier.is_complete());
         assert_eq!(verifier.verified_field().to_bitfield(), &[0b1100_0000]);
+    }
+
+    /// Pins the plan's piece-sharing pass (`ARCHITECTURE.md` §7's "open M1
+    /// optimization target"): a verifier can adopt the metainfo's shared
+    /// `Arc<[u8]>` digest table with zero copies and judge with exactly the
+    /// borrowed constructor's verdicts and bookkeeping.
+    #[test]
+    fn from_shared_matches_borrowed_verdicts() {
+        let pieces = vec![piece_bytes(0, 128), piece_bytes(1, 128)];
+        let hashes: Arc<[u8]> = hash_pieces(&pieces).into();
+        let mut shared = PieceVerifier::from_shared(Arc::clone(&hashes), 2).unwrap();
+        let mut borrowed = PieceVerifier::new(&hashes, 2).unwrap();
+        assert_eq!(shared.piece_count(), borrowed.piece_count());
+        assert_eq!(
+            shared.expected_hash(0).unwrap(),
+            borrowed.expected_hash(0).unwrap()
+        );
+        assert!(shared.verify_piece(0, &pieces[0]).unwrap());
+        assert!(borrowed.verify_piece(0, &pieces[0]).unwrap());
+        // An empty final piece hashes to a mismatch: data either way.
+        assert!(!shared.verify_piece(1, &[]).unwrap());
+        assert!(!borrowed.verify_piece(1, &[]).unwrap());
+        assert_eq!(shared.verified_count(), borrowed.verified_count());
+        assert_eq!(
+            shared.verified_field().to_bitfield(),
+            borrowed.verified_field().to_bitfield()
+        );
+    }
+
+    /// The shared constructor re-arms every guard the borrowed one does.
+    #[test]
+    fn from_shared_rejects_the_same_bad_shapes() {
+        let empty: Arc<[u8]> = Arc::from(Vec::new());
+        let err = PieceVerifier::from_shared(empty, 0).unwrap_err();
+        assert!(err.to_string().contains("at least one piece"));
+        let err = PieceVerifier::from_shared(Arc::from(vec![0_u8; 23]), 1).unwrap_err();
+        assert!(err.to_string().contains("not a multiple of 20"));
+        let err = PieceVerifier::from_shared(Arc::from(vec![0_u8; 40]), 3).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("carries 2 digests, the torrent has 3")
+        );
+        let too_many = crate::downloader::MAX_PIECES + 1;
+        let empty: Arc<[u8]> = Arc::from(Vec::new());
+        assert!(PieceVerifier::from_shared(empty, too_many).is_err());
+    }
+
+    /// The point of the pass: the owning verifier (`PieceVerifier<'static>`)
+    /// moves across threads with its digest table — no metainfo borrow in
+    /// sight — and still judges against the same bytes.
+    #[test]
+    fn shared_verifier_crosses_threads() {
+        let pieces = vec![piece_bytes(0, 128), piece_bytes(1, 128)];
+        let hashes: Arc<[u8]> = hash_pieces(&pieces).into();
+        let verifier = PieceVerifier::from_shared(Arc::clone(&hashes), 2).unwrap();
+        let tail = std::thread::spawn(move || {
+            let mut verifier = verifier;
+            assert!(verifier.verify_piece(0, &pieces[0]).unwrap());
+            assert_eq!(verifier.verified_count(), 1);
+            verifier.expected_hash(1).unwrap().to_vec()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(&tail, &hashes[20..40]);
     }
 }
