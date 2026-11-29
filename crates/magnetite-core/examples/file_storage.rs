@@ -11,6 +11,7 @@
 //! (`ARCHITECTURE.md` §9) end to end, no socket needed.
 
 use std::fs;
+use std::sync::Arc;
 
 use magnetite_core::error::Result;
 use magnetite_core::metainfo::{TorrentFile, TorrentInfo};
@@ -49,7 +50,7 @@ fn main() -> Result<()> {
             },
         ],
         piece_length: 6,
-        pieces: vec![0_u8; 60],
+        pieces: Arc::from(vec![0_u8; 60]),
         private: false,
     };
     let root = std::env::temp_dir().join("magnetite-file-storage-demo");
