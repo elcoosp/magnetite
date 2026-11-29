@@ -298,7 +298,14 @@ impl Availability {
 }
 
 /// How the next piece to download is chosen.
+///
+/// Selection policies are an open set — swarm-aware, deadline-driven, or
+/// progressive-download orderings are the embedder's next requests — so
+/// the enum is `#[non_exhaustive]`: match with a catch-all arm and treat
+/// a future policy as data. Constructing the shipped policies is
+/// unaffected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum PieceStrategy {
     /// Lowest-indexed missing piece: deterministic and baseline-able.
     #[default]
