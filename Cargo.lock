@@ -634,6 +634,7 @@ dependencies = [
  "percent-encoding",
  "proptest",
  "sha1",
+ "tempfile",
  "thiserror",
  "tokio",
  "tracing",
