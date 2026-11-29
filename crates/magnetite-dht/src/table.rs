@@ -23,7 +23,14 @@ use crate::node_id::NodeId;
 pub const KBUCKET_SIZE: usize = 8;
 
 /// What [`RoutingTable::insert`] did with the contact.
+///
+/// Eviction policies are the documented seam this table leaves to the
+/// refresh logic, and their verdicts surface here — so the enum is
+/// `#[non_exhaustive]` (the M4 hardening seam): a future policy's new
+/// outcome lands as data in callers' catch-all arms, never a compile
+/// break.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum InsertOutcome {
     /// A new contact entered the table.
     Inserted,
