@@ -16,8 +16,12 @@
 //! advertised window and an additive congestion window, buffers bounded
 //! out-of-order arrivals until the gap fills, and answers "what timed
 //! out?" from caller-supplied timestamps — no clocks, no executor, no
-//! I/O. The UDP socket edge that drives it stays future work, exactly
-//! like every other groundwork edge in this crate.
+//! I/O. The UDP socket edge that drives it ships behind the `utp-socket`
+//! feature — `crate::utp_socket`'s `UtpSocket` drives this connection per
+//! datagram over a real `tokio` UDP socket, with the retransmit bytes the
+//! connection deliberately drops held by its resend queue — and the
+//! `tokio::io` shell the peer wire session rides ships with it as
+//! `UtpStream`.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
@@ -804,7 +808,7 @@ impl Connection {
 /// `seq` counts as already received (or acked) when it sits at or before
 /// `ack` in u16 sequence space — the wraparound window BEP 29 fixes at
 /// less than half the space.
-fn seq_at_or_before(seq_nr: u16, ack_nr: u16) -> bool {
+pub(crate) fn seq_at_or_before(seq_nr: u16, ack_nr: u16) -> bool {
     ack_nr.wrapping_sub(seq_nr) < 0x8000
 }
 
