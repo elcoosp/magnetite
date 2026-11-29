@@ -107,6 +107,9 @@ fn main() -> Result<()> {
             );
         }
         ServeDecision::PieceNotVerified { .. } => unreachable!("piece 1 verified"),
+        // The verdict set is `#[non_exhaustive]`: a future refusal lands
+        // here as data, never as a compile break.
+        other => unreachable!("unexpected serve verdict: {other:?}"),
     }
 
     // 3. A piece the backend never held reads as `Ok(None)` — data, not an
