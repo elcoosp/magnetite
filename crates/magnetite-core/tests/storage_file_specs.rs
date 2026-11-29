@@ -18,6 +18,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use magnetite_core::error::Error;
 use magnetite_core::metainfo::{TorrentFile, TorrentInfo};
@@ -49,7 +50,7 @@ fn multi_fixture() -> TorrentInfo {
             },
         ],
         piece_length: 6,
-        pieces: vec![0_u8; 60],
+        pieces: Arc::from(vec![0_u8; 60]),
         private: false,
     }
 }
@@ -60,7 +61,7 @@ fn single_fixture() -> TorrentInfo {
         name: "solo.bin".to_string(),
         length: 20,
         piece_length: 8,
-        pieces: vec![0_u8; 60],
+        pieces: Arc::from(vec![0_u8; 60]),
         private: false,
     }
 }
@@ -273,7 +274,9 @@ fn hostile_layouts_are_typed_errors() {
     });
     expect_hostile_error(dir.path(), &|info: &mut TorrentInfo| {
         if let TorrentInfo::Multi { pieces, .. } = info {
-            pieces.truncate(40);
+            // Two digests where the layout promises three: a hostile table.
+            let truncated = Arc::from(&pieces[..40]);
+            *pieces = truncated;
         }
     });
     expect_hostile_error(dir.path(), &|info: &mut TorrentInfo| {
@@ -372,7 +375,7 @@ async fn file_storage_drops_into_the_stream_session() {
         name: "wire.bin".to_string(),
         length: u64::from(PIECES * PIECE_LEN),
         piece_length: u64::from(PIECE_LEN),
-        pieces: hashes.to_vec(),
+        pieces: Arc::from(hashes.to_vec()),
         private: false,
     };
     let mut storage = FileStorage::create(dir.path(), &info).expect("layout created");
