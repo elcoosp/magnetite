@@ -20,7 +20,7 @@
 //! and, behind the `stream` and `utp-socket` features, the `tokio` I/O
 //! edges that turn those runtime-free seams into real connections: the
 //! stream session's TCP reader and the uTP transport's UDP socket edge,
-//! whose [`utp_socket::UtpStream`] `AsyncRead` + `AsyncWrite` shell the
+//! whose `utp_socket::UtpStream` `AsyncRead` + `AsyncWrite` shell the
 //! stream session reader accepts directly — peer-wire sessions ride uTP
 //! the way they ride TCP.
 //!
