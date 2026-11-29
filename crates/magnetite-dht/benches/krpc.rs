@@ -4,7 +4,7 @@
 //! `get_peers` query and a 50-peer reply are the hot shapes a real node
 //! serves — and the table row pins `closest_to` over a fully populated
 //! table (128 contacts spread over buckets), the shape every `find_node`
-//! reply and the future iterative lookup pay.
+//! reply and the session engine's iterative lookup pay.
 
 use std::hint::black_box;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
