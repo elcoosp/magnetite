@@ -10,9 +10,10 @@
 //!
 //! Eviction is deliberately *not* automatic: a full bucket answers
 //! [`InsertOutcome::BucketFull`] with the candidate it rejected, so the
-//! caller — the future refresh logic — decides whether to probe the
-//! stalest contact first. That is the same "the caller owns the policy"
-//! seam the endgame board and the upload policy shipped with.
+//! caller — the session engine's bucket-refresh task (`session`) —
+//! decides whether to probe the stalest contact first. That is the same
+//! "the caller owns the policy" seam the endgame board and the upload
+//! policy shipped with.
 
 use crate::contact::Contact;
 use crate::node_id::NodeId;
@@ -93,7 +94,8 @@ impl RoutingTable {
 
     /// The up-to-`count` contacts closest to `target` by XOR distance,
     /// scarcest distance first, ties broken by id order — the same shape a
-    /// `find_node` reply and the future iterative lookup both need.
+    /// `find_node` reply and the session engine's iterative lookup
+    /// (`session`) both need.
     #[must_use]
     pub fn closest_to(&self, target: &NodeId, count: usize) -> Vec<Contact> {
         let mut all: Vec<Contact> = self
