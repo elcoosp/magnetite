@@ -2,11 +2,12 @@
 
 use std::borrow::Cow;
 use std::hint::black_box;
+use std::sync::Arc;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use magnetite_core::bencode::{self, Value};
 use magnetite_core::magnet;
-use magnetite_core::metainfo::MetaInfo;
+use magnetite_core::metainfo::{MetaInfo, TorrentInfo};
 
 fn sample_torrent() -> Vec<u8> {
     let pieces = vec![0x5A_u8; 20 * 256]; // 256 pieces
@@ -71,6 +72,23 @@ fn bench_parsing(c: &mut Criterion) {
     });
     group.bench_function("magnet/typical-uri", |b| {
         b.iter(|| magnet::parse(black_box(magnet_uri)).unwrap());
+    });
+
+    // The piece-sharing pass (`ARCHITECTURE.md` §7): cloning a metainfo
+    // shares its digest table by reference count, where the pre-pass shape
+    // deep-copied the bytes on every clone. Both rows move the same table.
+    let meta = MetaInfo::parse(&torrent).unwrap();
+    let table: Arc<[u8]> = match &meta.info {
+        TorrentInfo::Single { pieces, .. } | TorrentInfo::Multi { pieces, .. } => {
+            Arc::clone(pieces)
+        }
+    };
+    group.throughput(Throughput::Bytes(table.len() as u64));
+    group.bench_function("metainfo-clone/shared-digest-table", |b| {
+        b.iter(|| black_box(&meta).clone());
+    });
+    group.bench_function("metainfo-clone/deep-copy-baseline", |b| {
+        b.iter(|| black_box(&table).to_vec());
     });
     group.finish();
 }
