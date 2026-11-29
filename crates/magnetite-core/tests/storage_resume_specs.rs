@@ -18,6 +18,7 @@
 //! truth: no journal to drift, no piece trusted before its digest matches.
 
 use std::fs;
+use std::sync::Arc;
 
 use magnetite_core::error::Error;
 use magnetite_core::metainfo::{TorrentFile, TorrentInfo};
@@ -31,7 +32,7 @@ fn layout() -> TorrentInfo {
         name: "solo.bin".to_string(),
         length: 18,
         piece_length: 6,
-        pieces: vec![0_u8; 60],
+        pieces: Arc::from(vec![0_u8; 60]),
         private: false,
     }
 }
@@ -52,7 +53,7 @@ fn multi_layout() -> TorrentInfo {
             },
         ],
         piece_length: 6,
-        pieces: vec![0_u8; 60],
+        pieces: Arc::from(vec![0_u8; 60]),
         private: false,
     }
 }
@@ -266,7 +267,7 @@ async fn resumed_download_completes_over_the_wire() {
         name: "wire.bin".to_string(),
         length: u64::from(PIECES * PIECE_LEN),
         piece_length: u64::from(PIECE_LEN),
-        pieces: digests.clone(),
+        pieces: Arc::from(digests.clone()),
         private: false,
     };
 
