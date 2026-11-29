@@ -168,7 +168,14 @@ impl Handshake {
 }
 
 /// One framed peer wire message, borrowed from the input where possible.
+///
+/// The BEP 3 base ids are grammar-pinned, but the *wire* is not: peer
+/// extensions (BEP 10 extended frames ride [`Message::Extended`], BEP 9
+/// metadata exchange, BEP 6 fast extension) keep adding ids, so the enum
+/// is `#[non_exhaustive]` — match with a catch-all arm and route unknown
+/// future variants as data, exactly like [`Message::Unknown`] does today.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Message<'a> {
     /// Zero length prefix; no id byte, no payload.
     KeepAlive,
