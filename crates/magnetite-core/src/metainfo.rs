@@ -7,6 +7,14 @@
 //! already byte-sorted — the digest is identical to hashing a canonical
 //! re-encoding, and for the rare non-canonical ones it is the same value
 //! every mainstream client computes.
+//!
+//! The per-piece digest table is a shared [`Arc<[u8]>`]: the parse
+//! allocates it once, clones of the metainfo share it by reference count,
+//! and [`MetaInfo::digest_table`] hands the same allocation out for
+//! [`crate::verify::PieceVerifier::from_shared`] — the piece-sharing pass
+//! `ARCHITECTURE.md` §7 pinned as an open M1 optimization target.
+
+use std::sync::Arc;
 
 use sha1::{Digest, Sha1};
 
@@ -25,8 +33,12 @@ pub enum TorrentInfo {
         length: u64,
         /// Piece size in bytes (the last piece may be shorter).
         piece_length: u64,
-        /// Concatenated 20-byte SHA-1 hashes, one per piece.
-        pieces: Vec<u8>,
+        /// Concatenated 20-byte SHA-1 hashes, one per piece. Shared by
+        /// reference count: the parse allocates the table once and every
+        /// clone of this metainfo hands out the same allocation instead of
+        /// deep-copying the bytes (the plan's piece-sharing pass,
+        /// `ARCHITECTURE.md` §7).
+        pieces: Arc<[u8]>,
         /// `private` flag (BEP 27).
         private: bool,
     },
@@ -38,8 +50,9 @@ pub enum TorrentInfo {
         files: Vec<TorrentFile>,
         /// Piece size in bytes.
         piece_length: u64,
-        /// Concatenated 20-byte SHA-1 hashes, one per piece.
-        pieces: Vec<u8>,
+        /// Concatenated 20-byte SHA-1 hashes, one per piece. Shared by
+        /// reference count, like the single-file variant's table.
+        pieces: Arc<[u8]>,
         /// `private` flag (BEP 27).
         private: bool,
     },
@@ -141,6 +154,25 @@ impl MetaInfo {
         };
         (pieces.len() / 20) as u64
     }
+
+    /// The torrent's digest table — the `pieces` bytes as a shared
+    /// `Arc<[u8]>` — handed out by reference count. The parse allocates the
+    /// table once; clones of this metainfo and every `digest_table` call
+    /// share that one allocation, so a
+    /// [`crate::verify::PieceVerifier::from_shared`] (or any number of
+    /// sessions on a swarm) can own the digests with zero copies.
+    ///
+    /// This closes the plan's open optimization target (`ARCHITECTURE.md`
+    /// §7): the parse's deliberate `pieces` copy is a shared allocation, and
+    /// cloning a metainfo is a reference-count bump instead of a deep copy.
+    #[must_use]
+    pub fn digest_table(&self) -> Arc<[u8]> {
+        match &self.info {
+            TorrentInfo::Single { pieces, .. } | TorrentInfo::Multi { pieces, .. } => {
+                Arc::clone(pieces)
+            }
+        }
+    }
 }
 
 fn opt_string(field: Option<&Value<'_>>) -> Option<String> {
@@ -199,8 +231,10 @@ fn parse_info(info: &Value<'_>) -> Result<TorrentInfo> {
         ));
     }
 
-    let pieces = match info.get(b"pieces") {
-        Some(Value::Bytes(b)) => b.to_vec(),
+    let pieces: Arc<[u8]> = match info.get(b"pieces") {
+        // One allocation per parse: the digest table every clone,
+        // `digest_table` call, and `from_shared` verifier shares.
+        Some(Value::Bytes(b)) => Arc::from(&b[..]),
         Some(found) => {
             return Err(Error::Metainfo(format!(
                 "`pieces` must be a byte string, got {}",
@@ -314,6 +348,7 @@ fn parse_announce_list(field: Option<&Value<'_>>) -> Result<Vec<Vec<String>>> {
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
+    use std::sync::Arc;
 
     use super::*;
 
@@ -579,5 +614,40 @@ mod tests {
                 .to_string()
                 .contains("`announce-list` tiers must be lists, got a dictionary")
         );
+    }
+
+    /// Pins the plan's open optimization target (`ARCHITECTURE.md` §7):
+    /// "an `Arc<[u8]>` piece-sharing pass is still an open M1 optimization
+    /// target." The digest table is built once per parse; clones share it
+    /// by reference count instead of deep-copying the bytes, and an
+    /// independent parse still owns its own table.
+    #[test]
+    fn cloned_metainfo_shares_the_digest_table() {
+        let meta = MetaInfo::parse(&single_torrent()).unwrap();
+        let clone = meta.clone();
+        let table = meta.digest_table();
+        assert!(Arc::ptr_eq(&table, &clone.digest_table()));
+        // The table *is* the info dictionary's digest bytes, shared.
+        let info_pieces = match &meta.info {
+            TorrentInfo::Single { pieces, .. } | TorrentInfo::Multi { pieces, .. } => pieces,
+        };
+        assert!(Arc::ptr_eq(&table, info_pieces));
+        let other = MetaInfo::parse(&single_torrent()).unwrap();
+        assert!(!Arc::ptr_eq(&table, &other.digest_table()));
+    }
+
+    /// `digest_table` exposes the parsed digests as the zero-copy seam
+    /// `PieceVerifier::from_shared` consumes: one allocation per parse,
+    /// handed out by reference count.
+    #[test]
+    fn digest_table_exposes_the_parsed_digests() {
+        let meta = MetaInfo::parse(&single_torrent()).unwrap();
+        let table = meta.digest_table();
+        assert_eq!(table.len(), 20);
+        assert_eq!(meta.piece_count(), 1);
+        let info_pieces = match &meta.info {
+            TorrentInfo::Single { pieces, .. } | TorrentInfo::Multi { pieces, .. } => pieces,
+        };
+        assert_eq!(&*table, &info_pieces[..]);
     }
 }
