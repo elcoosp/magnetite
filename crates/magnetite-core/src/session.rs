@@ -229,7 +229,14 @@ impl RequestPipeline {
 /// rejected indexes for re-request bookkeeping. Control events describe
 /// what the peer's state change did to the pipeline and the swarm
 /// bookkeeping.
+///
+/// The event set grows with the wire: every peer extension the pump
+/// learns to route (BEP 11 peer exchange did, future ones will) reports
+/// through a new variant, so the enum is `#[non_exhaustive]` — match
+/// with a catch-all arm so a future variant is data to log, not a
+/// compile error.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SessionEvent {
     /// A block was buffered into a piece still missing blocks (`pending`
     /// counts the blocks that must still arrive before assembly).
@@ -314,7 +321,13 @@ pub enum SessionEvent {
 /// a peer asking for bytes the session has not verified yet is the normal
 /// middle of a download, while a request that does not match the layout at
 /// all is a caller bug surfaced as [`Error::Download`].
+///
+/// Serve-policy verdicts are an open set — rate-shape and seeding-ratio
+/// refusals are the swarm layer's future asks — so the enum is
+/// `#[non_exhaustive]`; match with a catch-all arm and treat a future
+/// verdict as a refusal unless proven otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ServeDecision {
     /// The block is layout-valid and its piece verified: send
     /// `Message::Piece` with the plan's slice of the caller's stored bytes.
