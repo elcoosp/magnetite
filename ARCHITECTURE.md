@@ -396,6 +396,7 @@ ledger record/release ~24 ns, upload serve policy ~5 ns).
 | **M2** | DHT (BEP 5), PEX, uTP (BEP 29) | `magnetite-dht` crate; session state machine behind `&self` + internal tasks. |
 | **M3** | Storage abstraction (multi-file, sparse, resume) | `Storage` trait so embedding apps can back it with anything; verify pipeline streams pieces without re-reading. |
 | **M4** | Library API hardening, fuzzing in CI (`cargo-fuzz`), semver checks | Fuzz targets derived from `tests/properties.rs` strategies. |
+| **M4 (library API hardening — shipped in 0.8.0)** | Forward-compatibility seam on the evolving public enums | The fuzz and semver legs shipped with the fuzz scaffold and the CI's semver job; the hardening leg lands last: every public enum whose variant set tracks the ecosystem — the `Error` taxonomy (which grew `Dht`, then `Pex`/`Utp`), the peer wire `Message`, the `SessionEvent`/`ServeDecision`/`StepEvent` verdicts, `PieceStrategy`, uTP's `Incoming`, and the DHT's `Method`/`QueryArgs`/`ServedEvent`/`InsertOutcome` — is `#[non_exhaustive]`, so a variant a future drop adds is data in a consumer's catch-all arm instead of a compile break. Grammar-pinned enums (the bencode `Value` and `BencodeErrorKind`, `TorrentInfo`, the tracker `Event`, uTP's `PacketType`/`ConnectionState`) stay exhaustive-matchable on purpose. The seam is pinned by `compile_fail` doctests on `error::Error` and `krpc::Method`, runtime specs in `tests/api_hardening_specs.rs`, and an `api` bench row proving the catch-all dispatch is free. |
 
 ## 10. Risks & mitigations
 
