@@ -7,6 +7,7 @@
 //! `tests/properties.rs` strategies" — one source, two consumers).
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use magnetite_core::bencode::{self, Value};
 use magnetite_core::downloader::{
@@ -14,6 +15,7 @@ use magnetite_core::downloader::{
 };
 use magnetite_core::infohash::InfoHash;
 
+use magnetite_core::metainfo::MetaInfo;
 use magnetite_core::peer_wire::{self, Handshake, Message};
 use magnetite_core::pex::{ExtHandshake, PexMessage};
 use magnetite_core::tracker;
@@ -831,4 +833,48 @@ proptest! {
             let _ = board.pick_endgame();
         }
     }
+
+    /// `ARCHITECTURE.md` §7's piece-sharing pass: a parsed metainfo's
+    /// digest table is a shared `Arc<[u8]>` — clones share it by reference
+    /// count instead of deep-copying the bytes, and `digest_table` hands
+    /// out that same allocation for `PieceVerifier::from_shared`.
+    #[test]
+    fn cloned_metainfo_shares_the_digest_table(
+        digests in proptest::collection::vec(any::<u8>(), 20..200).prop_map(|bytes| {
+            let whole = bytes.len() - bytes.len() % 20;
+            bytes[..whole].to_vec()
+        }),
+    ) {
+        let torrent = single_file_torrent(&digests);
+        let meta = MetaInfo::parse(&torrent).unwrap();
+        let clone = meta.clone();
+        let table = meta.digest_table();
+        prop_assert!(Arc::ptr_eq(&table, &clone.digest_table()));
+        prop_assert_eq!(meta.piece_count(), (digests.len() / 20) as u64);
+        prop_assert_eq!(&table[..], &digests[..]);
+    }
+}
+
+/// Encodes a minimal single-file torrent whose `pieces` field is exactly
+/// `digests` — the property suite's metainfo generator for the
+/// digest-sharing property.
+fn single_file_torrent(digests: &[u8]) -> Vec<u8> {
+    let info = Value::Dict(
+        [
+            (Cow::Borrowed(&b"length"[..]), Value::Int(1024)),
+            (
+                Cow::Borrowed(&b"name"[..]),
+                Value::Bytes(Cow::Borrowed(&b"file.bin"[..])),
+            ),
+            (Cow::Borrowed(&b"piece length"[..]), Value::Int(16_384)),
+            (
+                Cow::Borrowed(&b"pieces"[..]),
+                Value::Bytes(Cow::Owned(digests.to_vec())),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let root = Value::Dict([(Cow::Borrowed(&b"info"[..]), info)].into_iter().collect());
+    bencode::encode_to_vec(&root).unwrap()
 }
