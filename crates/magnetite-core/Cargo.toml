@@ -58,6 +58,14 @@ utp-socket = ["dep:tokio"]
 name = "codec"
 harness = false
 
+# The api bench stays runtime-free: it pins the cost the M4 hardening seam
+# adds to the paths it touches — the error taxonomy's render plus the
+# diagnostic-code fetch, and the wire message dispatch under the catch-all
+# arm `#[non_exhaustive]` requires.
+[[bench]]
+name = "api"
+harness = false
+
 [[bench]]
 name = "parsing"
 harness = false
