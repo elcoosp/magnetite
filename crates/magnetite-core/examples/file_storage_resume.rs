@@ -10,6 +10,7 @@
 //! piece, and a final scan confirms the completed download.
 
 use std::fs;
+use std::sync::Arc;
 
 use magnetite_core::error::Result;
 use magnetite_core::metainfo::TorrentInfo;
@@ -36,7 +37,7 @@ fn main() -> Result<()> {
         name: "solo.bin".to_string(),
         length: 18,
         piece_length: 6,
-        pieces: digests.clone(),
+        pieces: Arc::from(digests.clone()),
         private: false,
     };
     let root = std::env::temp_dir().join("magnetite-file-storage-resume-demo");
