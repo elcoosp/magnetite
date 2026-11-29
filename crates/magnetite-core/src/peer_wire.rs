@@ -5,8 +5,8 @@
 //! (wire layouts sliced straight out of the caller's buffer), adversarial
 //! bytes are typed errors — never panics — and there is no I/O here at all,
 //! so the runtime-free downloader ([`crate::downloader`]) and the session
-//! pump ([`crate::session`]) consume this codec directly, and the future
-//! `tokio` stream session stays a thin socket edge on top.
+//! pump ([`crate::session`]) consume this codec directly, and the `tokio`
+//! stream session (`session_stream`) is the thin socket edge on top.
 //!
 //! Protocol shape:
 //!
