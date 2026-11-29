@@ -36,6 +36,9 @@ magnetite-strategies = { workspace = true }
 proptest = { workspace = true }
 # The file-storage specs build disposable download directories.
 tempfile = { workspace = true }
+# The uTP stream-shell specs digest the download layout with the same
+# SHA-1 the verifier borrows.
+sha1 = { workspace = true }
 tokio = { workspace = true }
 tracing-subscriber = { workspace = true }
 
@@ -111,6 +114,20 @@ required-features = ["stream"]
 name = "utp_socket"
 harness = false
 required-features = ["utp-socket"]
+
+# The uTP stream bench needs `tokio` too: it measures the shell's duplex
+# transfer over the socket edge, behind the same feature.
+[[bench]]
+name = "utp_stream"
+harness = false
+required-features = ["utp-socket"]
+
+# The session-over-uTP example needs `tokio`'s net + rt and both I/O edges
+# (`stream` for the peer-wire session reader, `utp-socket` for the uTP
+# transport), so it is gated behind both features.
+[[example]]
+name = "session_utp"
+required-features = ["stream", "utp-socket"]
 
 # The uTP socket example needs `tokio`'s net + rt, so it is gated behind
 # the `utp-socket` feature.
