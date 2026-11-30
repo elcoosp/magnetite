@@ -7,7 +7,7 @@ use std::sync::Arc;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use magnetite_core::bencode::{self, Value};
 use magnetite_core::magnet;
-use magnetite_core::metainfo::{MetaInfo, TorrentInfo};
+use magnetite_core::metainfo::{MetaInfo, TorrentBuilder, TorrentInfo};
 
 fn sample_torrent() -> Vec<u8> {
     let pieces = vec![0x5A_u8; 20 * 256]; // 256 pieces
@@ -93,5 +93,43 @@ fn bench_parsing(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_parsing);
+/// Construction rows for the metainfo builder: the digest loop plus
+/// canonical dict assembly, measured at the same 2 MiB scale the parse
+/// rows ride — so `build` and `parse` costs read against each other.
+fn bench_building(c: &mut Criterion) {
+    let mut group = c.benchmark_group("build");
+
+    let content = vec![0xA5_u8; 2 * 1024 * 1024];
+    group.throughput(Throughput::Bytes(content.len() as u64));
+    group.bench_function("single-file/2mib-8-pieces", |b| {
+        b.iter(|| {
+            TorrentBuilder::single_file("bench.bin", 262_144, black_box(content.as_slice()))
+                .build()
+                .unwrap()
+        });
+    });
+
+    // The 64-file layout the parse fixture mirrors: the same digest work
+    // plus per-file dict assembly and the root encode.
+    let files: Vec<Vec<u8>> = (0..64_u16)
+        .map(|i| vec![u8::try_from(usize::from(i) % 251).unwrap_or(0); 32 * 1024])
+        .collect();
+    group.throughput(Throughput::Bytes(u64::from(64_u16) * 32 * 1024));
+    group.bench_function("multi-file/64-file-2mib", |b| {
+        b.iter(|| {
+            let mut builder = TorrentBuilder::multi_file("sample", 262_144);
+            for (i, file) in files.iter().enumerate() {
+                builder = builder.file(
+                    &[&format!("dir{i}"), &format!("file{i}.bin")],
+                    file.as_slice(),
+                );
+            }
+            builder.build().unwrap()
+        });
+    });
+
+    group.finish();
+}
+
+criterion_group!(benches, bench_parsing, bench_building);
 criterion_main!(benches);
