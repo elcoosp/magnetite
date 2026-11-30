@@ -10,6 +10,7 @@ on:
     paths:
       - "fuzz/**"
       - "crates/magnetite-core/**"
+      - "crates/magnetite-dht/**"
       - "crates/magnetite-strategies/**"
 
 concurrency:
