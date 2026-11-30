@@ -291,14 +291,17 @@ nanoseconds — refusing an unverified request costs exactly as little.
 > before 1.0.
 > Since 0.7.0 the socket edge landed too: the `tokio` stream session reader (behind the
 > `stream` feature) turns the runtime-free pump into a real async connection, the
-> [`storage`](crates/magnetite-core/src/storage.rs) seam holds verified piece bytes
-> behind the `Storage` trait with an in-memory backend, and the M2 groundwork
-> shipped — the `magnetite-dht` crate (BEP 5 KRPC codec, Kademlia routing table,
-> peer store, and a blocking UDP node), the peer-exchange seam (BEP 10 extended
-> handshake, BEP 11 `ut_pex`), and the uTP transport codec (BEP 29). The **M4**
-> row is done too: the fuzz targets (derived from the shared
+> [`storage`](crates/magnetite-core/src/storage.rs) seam holds verified piece bytes behind
+> the `Storage` trait with in-memory and file-backed backends (multi-file sparse layouts,
+> plus resume by re-deriving held state from disk), and the M2
+> groundwork shipped — the `magnetite-dht` crate (BEP 5 KRPC codec, Kademlia routing table,
+> peer store, and a blocking UDP node, with the async session engine behind the `session`
+> feature: iterative lookups, bootstrap, bucket refresh, and the swarm announce loop), the
+> peer-exchange seam (BEP 10 extended handshake, BEP 11 `ut_pex`), and the uTP transport
+> codec (BEP 29). The **M4** row is done too: the fuzz targets (derived from the shared
 > [`magnetite-strategies`](crates/magnetite-strategies/src/lib.rs) property
-> strategies) run in CI on a schedule
+> strategies — now including the DHT's `dht` module and its `krpc_datagrams` target)
+> run in CI on a schedule
 > ([`.github/workflows/fuzz.yml`](.github/workflows/fuzz.yml)), the public API is
 > gated by `cargo-semver-checks` against the last release tag, and since 0.8.0
 > the library-API hardening leg ships as well — every public enum whose variant
