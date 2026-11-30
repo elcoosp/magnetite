@@ -27,6 +27,18 @@
 //! [`crate::peer_wire::next_message`] / [`crate::peer_wire::Handshake`], and
 //! [`Message::into_owned`] is the single seam that crosses an await point.
 //!
+//! The write side is symmetric with the read side: `step` writes the pump's
+//! auto-planned requests and auto-served pieces, and
+//! [`StreamSession::send_message`] writes the frames the *caller* composes —
+//! the wire `Cancel` of [`SessionPump::cancel_request`] (wrapped one step
+//! further by [`StreamSession::cancel_request`]), the BEP 10 extended
+//! handshake that advertises `ut_pex`
+//! ([`crate::pex::ExtHandshake::advertising_pex`]), and the BEP 11
+//! `ut_pex` deltas a [`crate::pex::PexLedger`] composes at the negotiated
+//! id. That closes the peer-exchange story over the session edge: the pump
+//! routes the peer's handshake and deltas into
+//! [`SessionEvent::PeersDiscovered`], and the send seam carries ours out.
+//!
 //! ## House rules, unchanged from every shipped edge
 //!
 //! - Adversarial input is *data*: a truncated handshake or a malformed frame
@@ -454,6 +466,52 @@ where
     #[must_use]
     pub fn is_complete(&self) -> bool {
         self.pump.is_complete()
+    }
+
+    /// Writes one caller-composed frame to the peer: the outbound half the
+    /// `step` cycle never owned (it writes only the pump's auto-planned
+    /// `Request`s and auto-served `Piece` replies).
+    ///
+    /// Every frame the runtime-free pump composes or the caller judges
+    /// rides this seam — the wire `Cancel` that
+    /// [`SessionPump::cancel_request`] returns (wrapped by
+    /// [`StreamSession::cancel_request`]), a BEP 10 extended handshake
+    /// (`crate::pex::ExtHandshake::advertising_pex` at `ext_id` 0), and
+    /// the BEP 11 `ut_pex` deltas a [`crate::pex::PexLedger`] composes at
+    /// the negotiated id. Bookkeeping stays with the pump method the
+    /// caller invokes first; this edge only encodes and writes.
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`] when the write fails.
+    pub async fn send_message(&mut self, message: &Message<'_>) -> Result<()> {
+        let span = tracing::debug_span!("session_stream::send_message");
+        let _enter = span.enter();
+        let mut frame = Vec::new();
+        message.encode_into(&mut frame);
+        self.writer.write_all(&frame).await?;
+        tracing::debug!("outbound frame written");
+        Ok(())
+    }
+
+    /// Cancels one in-flight request through the runtime-free pump and
+    /// writes its wire `Cancel` — the thin-pump twin of
+    /// [`SessionPump::cancel_request`]: one judgment, one write.
+    ///
+    /// Returns whether a `Cancel` was sent: the pump answers `None` (and
+    /// nothing reaches the wire) when the pipeline holds no matching
+    /// request.
+    ///
+    /// # Errors
+    /// Returns [`Error::Download`] when the pump rejects the layout, and
+    /// [`Error::Io`] when the write fails.
+    pub async fn cancel_request(&mut self, index: u32, begin: u32) -> Result<bool> {
+        let span = tracing::debug_span!("session_stream::cancel_request");
+        let _enter = span.enter();
+        let Some(cancel) = self.pump.cancel_request(index, begin)? else {
+            return Ok(false);
+        };
+        self.send_message(&cancel).await?;
+        Ok(true)
     }
 
     /// Reads exactly enough bytes for one complete frame and routes it
