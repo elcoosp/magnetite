@@ -1,9 +1,7 @@
 //! End-to-end CLI tests: spawn the real `magnetite` binary.
 
-use std::borrow::Cow;
-
 use assert_cmd::Command;
-use magnetite_core::bencode::{self, Value};
+use magnetite_core::metainfo::TorrentBuilder;
 use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
 
@@ -11,24 +9,11 @@ fn cmd() -> Command {
     Command::cargo_bin("magnetite").expect("binary builds")
 }
 
-fn bytes(b: &'static [u8]) -> Value<'static> {
-    Value::Bytes(Cow::Borrowed(b))
-}
-
 fn fixture_torrent() -> Vec<u8> {
-    let info = Value::Dict(
-        [
-            (&b"length"[..], Value::Int(1024)),
-            (&b"name"[..], bytes(b"data.bin")),
-            (&b"piece length"[..], Value::Int(16384)),
-            (&b"pieces"[..], Value::Bytes(Cow::Owned(vec![0u8; 20]))),
-        ]
-        .into_iter()
-        .map(|(k, v)| (Cow::Borrowed(k), v))
-        .collect(),
-    );
-    let root = Value::Dict([(Cow::Borrowed(&b"info"[..]), info)].into_iter().collect());
-    bencode::encode_to_vec(&root).unwrap()
+    TorrentBuilder::single_file("data.bin", 16_384, vec![0_u8; 1024])
+        .build()
+        .expect("the fixture torrent builds")
+        .bytes
 }
 
 #[test]
