@@ -12,9 +12,15 @@
 //!   id) answered by a 16-byte reply carrying the 8-byte connection id.
 //! - `announce`: a 98-byte request (connection id, action 1, transaction id,
 //!   infohash, peer id, counters, event, ip, key, `num_want`, port) answered
-//!   by a 20-byte header followed by 6-byte `IPv4:port` peer entries in the
-//!   BEP 23 compact form; [`parse_compact_peers_v6`] handles the BEP 7
-//!   18-byte `IPv6` spelling.
+//!   by a 20-byte header followed by compact peer entries — 6-byte
+//!   `IPv4:port` pairs in the BEP 23 form ([`parse_announce_response`]) or,
+//!   for an announce over `IPv6`, 18-byte pairs in the BEP 7 form
+//!   ([`parse_announce_response_v6`]; BEP 15 §IPv6 ties the stride to the
+//!   datagram's address family).
+//! - `scrape`: one request (connection id, action 2, transaction id, then
+//!   1..=[`MAX_SCRAPE_INFOHASHES`] infohashes) answered by one 12-byte
+//!   `(seeders, completed, leechers)` tuple per infohash, in request order
+//!   ([`parse_scrape_response`]).
 //! - `error`: action 3 with a UTF-8 message, surfaced as [`Error::Tracker`].
 
 use std::io::ErrorKind;
@@ -43,8 +49,23 @@ pub const ANNOUNCE_RESPONSE_HEADER_LEN: usize = 20;
 /// making us allocate without bound.
 pub const MAX_RESPONSE_LEN: usize = 65_536;
 
+/// The most infohashes one scrape may carry. BEP 15: "Up to about 74
+/// torrents can be scraped at once. A full scrape can't be done with this
+/// protocol." [`UdpTrackerClient::scrape`] rejects batches beyond this
+/// bound before anything hits the wire.
+pub const MAX_SCRAPE_INFOHASHES: usize = 74;
+
+/// Wire size of a scrape reply header (action + transaction id). The
+/// per-infohash tuples follow.
+pub const SCRAPE_RESPONSE_HEADER_LEN: usize = 8;
+
+/// Wire size of one per-infohash scrape tuple: three big-endian `u32`
+/// counts (seeders, completed, leechers).
+pub const SCRAPE_TUPLE_LEN: usize = 12;
+
 const ACTION_CONNECT: u32 = 0;
 const ACTION_ANNOUNCE: u32 = 1;
+const ACTION_SCRAPE: u32 = 2;
 const ACTION_ERROR: u32 = 3;
 
 /// Lifecycle event an announce reports (BEP 15 wire values).
@@ -90,7 +111,9 @@ pub struct AnnounceParams {
     /// Lifecycle event this announce reports.
     pub event: Event,
     /// Client IP the tracker should advertise; `None` means the tracker
-    /// uses the datagram's source address (wire `0`).
+    /// uses the datagram's source address (wire `0`). BEP 15 §IPv6: the
+    /// wire field stays 32 bits wide regardless of family, so an announce
+    /// over `IPv6` must leave it unset.
     pub ip: Option<Ipv4Addr>,
     /// Per-session key that lets a client prove identity across IP changes.
     pub key: u32,
@@ -152,6 +175,44 @@ pub fn connect_request(transaction_id: u32) -> [u8; CONNECT_PACKET_LEN] {
     out
 }
 
+/// Builds a BEP 15 scrape request: connection id, action 2, transaction id,
+/// then one 20-byte infohash per swarm to scrape.
+///
+/// The batch must carry between one and [`MAX_SCRAPE_INFOHASHES`] infohashes
+/// — BEP 15: "Up to about 74 torrents can be scraped at once. A full scrape
+/// can't be done with this protocol." The wire form is variable length (16
+/// bytes plus 20 per infohash), so this returns a `Vec<u8>` instead of the
+/// fixed-size arrays the connect/announce builders use.
+///
+/// # Errors
+/// Returns [`Error::Tracker`] when the batch is empty or exceeds
+/// [`MAX_SCRAPE_INFOHASHES`].
+pub fn scrape_request(
+    connection_id: i64,
+    info_hashes: &[InfoHash],
+    transaction_id: u32,
+) -> Result<Vec<u8>> {
+    if info_hashes.is_empty() {
+        return Err(Error::Tracker(
+            "scrape request needs at least one info hash".into(),
+        ));
+    }
+    if info_hashes.len() > MAX_SCRAPE_INFOHASHES {
+        return Err(Error::Tracker(format!(
+            "scrape request supports at most {MAX_SCRAPE_INFOHASHES} info hashes, got {}",
+            info_hashes.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(16 + info_hashes.len() * 20);
+    out.extend_from_slice(&connection_id.to_be_bytes());
+    out.extend_from_slice(&ACTION_SCRAPE.to_be_bytes());
+    out.extend_from_slice(&transaction_id.to_be_bytes());
+    for hash in info_hashes {
+        out.extend_from_slice(&hash.as_bytes());
+    }
+    Ok(out)
+}
+
 /// Parses the 16-byte connect reply and returns the connection id.
 ///
 /// # Errors
@@ -178,6 +239,12 @@ pub fn parse_connect_response(transaction_id: u32, packet: &[u8]) -> Result<i64>
 }
 
 /// A parsed BEP 15 announce reply.
+///
+/// A UDP reply carries exactly one address family's peer list — BEP 15
+/// §IPv6: the stride is "determined by the address family of the
+/// underlying UDP packet" — so an `IPv4` reply fills [`AnnounceResponse::peers`]
+/// and an `IPv6` reply fills [`AnnounceResponse::peers6`] while the other
+/// stays empty (the BEP 7 shape, minus the HTTP `peers`/`peers6` keys).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnnounceResponse {
     /// Seconds the client should wait before re-announcing.
@@ -186,11 +253,22 @@ pub struct AnnounceResponse {
     pub leechers: u32,
     /// Tracker's count of seeders in the swarm.
     pub seeders: u32,
-    /// Compact `IPv4` peer addresses, in tracker order.
+    /// Compact `IPv4` peer addresses, in tracker order. Empty on an
+    /// `IPv6` reply.
     pub peers: Vec<SocketAddrV4>,
+    /// Compact `IPv6` peer addresses (BEP 7's 18-byte spelling), in
+    /// tracker order. Empty on an `IPv4` reply.
+    pub peers6: Vec<SocketAddrV6>,
 }
 
-/// Parses a BEP 15 announce reply: 20 header bytes plus compact peers.
+/// Parses a BEP 15 `IPv4` announce reply: 20 header bytes plus compact
+/// 6-byte peer entries (BEP 23).
+///
+/// An announce over `IPv6` uses the same layout with an 18-byte stride
+/// (BEP 15 §IPv6); [`parse_announce_response_v6`] is that twin. Which
+/// family a reply uses is determined by the address family of the
+/// underlying UDP packet, so [`UdpTrackerClient::announce`] dispatches on
+/// the negotiated tracker address.
 ///
 /// # Errors
 /// Returns [`Error::Tracker`] when the header is short or mismatched, or
@@ -208,6 +286,98 @@ pub fn parse_announce_response(transaction_id: u32, packet: &[u8]) -> Result<Ann
         leechers: read_u32(body, 4),
         seeders: read_u32(body, 8),
         peers: parse_compact_peers_v4(&body[12..])?,
+        peers6: Vec::new(),
+    })
+}
+
+/// Parses a BEP 15 `IPv6` announce reply: the same 20-byte header as the
+/// `IPv4` one, but the peer entries follow BEP 7's 18-byte spelling and
+/// land in [`AnnounceResponse::peers6`] (BEP 15 §IPv6: "the same structure
+/// as v4 ones, including the used action number except that the stride
+/// size of <IP address, TCP port> pairs in the response is 18 bytes
+/// instead of 6").
+///
+/// # Errors
+/// Returns [`Error::Tracker`] when the header is short or mismatched, or
+/// when the trailing peer bytes do not chunk into 18-byte entries.
+pub fn parse_announce_response_v6(transaction_id: u32, packet: &[u8]) -> Result<AnnounceResponse> {
+    let body = split_response_header(ACTION_ANNOUNCE, transaction_id, packet)?;
+    if body.len() < 12 {
+        return Err(Error::Tracker(format!(
+            "announce response needs at least {ANNOUNCE_RESPONSE_HEADER_LEN} bytes, got {}",
+            packet.len()
+        )));
+    }
+    Ok(AnnounceResponse {
+        interval: read_u32(body, 0),
+        leechers: read_u32(body, 4),
+        seeders: read_u32(body, 8),
+        peers: Vec::new(),
+        peers6: parse_compact_peers_v6(&body[12..])?,
+    })
+}
+
+/// The per-infohash swarm counts a scrape reply reports, in BEP 15's field
+/// order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrapeStats {
+    /// Peers currently serving the complete swarm.
+    pub seeders: u32,
+    /// Completed downloads the tracker has seen.
+    pub completed: u32,
+    /// Peers still leeching.
+    pub leechers: u32,
+}
+
+/// A parsed BEP 15 scrape reply: one [`ScrapeStats`] tuple per requested
+/// infohash, in request order.
+///
+/// BEP 15's reply layout is a fixed header ([`SCRAPE_RESPONSE_HEADER_LEN`])
+/// followed by one [`SCRAPE_TUPLE_LEN`]-byte tuple per infohash
+/// (seeders, completed, leechers), so the reply carries no peer lists —
+/// it is a cheap swarm-count probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScrapeResponse {
+    /// Swarm counts per requested infohash, in request order.
+    pub stats: Vec<ScrapeStats>,
+}
+
+/// Parses a BEP 15 scrape reply: the fixed header plus one 12-byte
+/// `(seeders, completed, leechers)` tuple per requested infohash.
+///
+/// A scrape of at least one infohash never legitimately answers with zero
+/// tuples, so an empty body is a typed error; trackers that do not
+/// implement scrape answer with the action-3 error reply, which
+/// [`split_response_header`] surfaces as [`Error::Tracker`].
+///
+/// # Errors
+/// Returns [`Error::Tracker`] when the header is short or mismatched, the
+/// body is empty, or the body does not chunk into [`SCRAPE_TUPLE_LEN`]-byte
+/// tuples.
+pub fn parse_scrape_response(transaction_id: u32, packet: &[u8]) -> Result<ScrapeResponse> {
+    let body = split_response_header(ACTION_SCRAPE, transaction_id, packet)?;
+    if body.is_empty() {
+        return Err(Error::Tracker(format!(
+            "scrape response needs at least {} bytes (header plus one tuple), got {}",
+            SCRAPE_RESPONSE_HEADER_LEN + SCRAPE_TUPLE_LEN,
+            packet.len()
+        )));
+    }
+    if body.len() % SCRAPE_TUPLE_LEN != 0 {
+        return Err(Error::Tracker(format!(
+            "scrape response body length {} is not a multiple of {SCRAPE_TUPLE_LEN}",
+            body.len()
+        )));
+    }
+    Ok(ScrapeResponse {
+        stats: body
+            .chunks_exact(SCRAPE_TUPLE_LEN)
+            .map(|tuple| ScrapeStats {
+                seeders: read_u32(tuple, 0),
+                completed: read_u32(tuple, 4),
+                leechers: read_u32(tuple, 8),
+            })
+            .collect(),
     })
 }
 
@@ -329,6 +499,11 @@ impl UdpTrackerClient {
 
     /// Announces `params` on the established connection.
     ///
+    /// The reply's peer stride follows the negotiated tracker address's
+    /// family (BEP 15 §IPv6): an `IPv4` tracker answers with 6-byte
+    /// compact entries in [`AnnounceResponse::peers`], an `IPv6` tracker
+    /// with 18-byte entries in [`AnnounceResponse::peers6`].
+    ///
     /// # Errors
     /// Returns [`Error::Tracker`] for malformed or error replies and
     /// timeouts, and [`Error::Io`] for socket failures.
@@ -337,7 +512,31 @@ impl UdpTrackerClient {
         let request = params.encode(self.connection_id, transaction_id);
         self.socket.send(&request)?;
         let reply = recv_reply(&self.socket, self.timeout)?;
-        parse_announce_response(transaction_id, &reply)
+        if self.server.is_ipv6() {
+            parse_announce_response_v6(transaction_id, &reply)
+        } else {
+            parse_announce_response(transaction_id, &reply)
+        }
+    }
+
+    /// Scrapes the swarm counts for `info_hashes` on the established
+    /// connection: one request carries up to [`MAX_SCRAPE_INFOHASHES`]
+    /// infohashes (BEP 15: "Up to about 74 torrents can be scraped at
+    /// once"), and the reply returns one `(seeders, completed, leechers)`
+    /// tuple per infohash, in request order.
+    ///
+    /// This is a cheap probe — no peer lists, no announce side effects —
+    /// so callers can rank swarms before committing announce slots.
+    ///
+    /// # Errors
+    /// Returns [`Error::Tracker`] for over-cap batches, malformed or error
+    /// replies, and timeouts, and [`Error::Io`] for socket failures.
+    pub fn scrape(&self, info_hashes: &[InfoHash]) -> Result<ScrapeResponse> {
+        let transaction_id = next_transaction_id();
+        let request = scrape_request(self.connection_id, info_hashes, transaction_id)?;
+        self.socket.send(&request)?;
+        let reply = recv_reply(&self.socket, self.timeout)?;
+        parse_scrape_response(transaction_id, &reply)
     }
 
     /// The connection id negotiated during the handshake.
@@ -487,23 +686,34 @@ mod tests {
         packet
     }
 
-    /// Spawns a UDP server on the loopback that answers every datagram by
+    /// Spawns a UDP server on `bind_addr` that answers every datagram by
     /// calling `responder` with the received packet.
+    fn spawn_tracker_on<F>(bind_addr: &str, responder: F) -> Result<SocketAddr, std::io::Error>
+    where
+        F: Fn(&[u8]) -> Vec<u8> + Send + 'static,
+    {
+        let socket = std::net::UdpSocket::bind(bind_addr)?;
+        let addr = socket.local_addr()?;
+        thread::spawn(move || {
+            let mut buf = [0_u8; 512];
+            loop {
+                let Ok((n, peer)) = socket.recv_from(&mut buf) else {
+                    continue;
+                };
+                let reply = responder(&buf[..n]);
+                let _ = socket.send_to(&reply, peer);
+            }
+        });
+        Ok(addr)
+    }
+
+    /// Spawns a UDP server on the `IPv4` loopback that answers every
+    /// datagram by calling `responder` with the received packet.
     fn spawn_tracker<F>(responder: F) -> SocketAddr
     where
         F: Fn(&[u8]) -> Vec<u8> + Send + 'static,
     {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let addr = socket.local_addr().unwrap();
-        thread::spawn(move || {
-            let mut buf = [0_u8; 512];
-            loop {
-                let (n, peer) = socket.recv_from(&mut buf).unwrap();
-                let reply = responder(&buf[..n]);
-                socket.send_to(&reply, peer).unwrap();
-            }
-        });
-        addr
+        spawn_tracker_on("127.0.0.1:0", responder).expect("an `IPv4` loopback port")
     }
 
     fn request_fields(packet: &[u8]) -> (u32, u32) {
@@ -705,6 +915,285 @@ mod tests {
         let err = parse_announce_response(TXID, &packet).unwrap_err();
         assert!(
             matches!(err, Error::Tracker(ref msg) if msg.contains("transaction id")),
+            "got {err}"
+        );
+    }
+
+    /// Builds a well-formed scrape reply around the given per-infohash
+    /// tuples (seeders, completed, leechers each).
+    fn scrape_reply(transaction_id: u32, tuples: &[(u32, u32, u32)]) -> Vec<u8> {
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&ACTION_SCRAPE.to_be_bytes());
+        packet.extend_from_slice(&transaction_id.to_be_bytes());
+        for &(seeders, completed, leechers) in tuples {
+            packet.extend_from_slice(&seeders.to_be_bytes());
+            packet.extend_from_slice(&completed.to_be_bytes());
+            packet.extend_from_slice(&leechers.to_be_bytes());
+        }
+        packet
+    }
+
+    /// Plan-fidelity pin: `ARCHITECTURE.md` §9, the **M1 (tracker)** row,
+    /// claims the "UDP tracker client (BEP 15)" — and BEP 15 defines the
+    /// scrape action 2 alongside connect (0) and announce (1):
+    ///
+    /// > Request: connection_id (offset 0), action 2 (offset 8),
+    /// > transaction_id (offset 12), then repeated 20-byte info_hash
+    /// > strings at `16 + 20 * n`. Response: action 2, transaction_id,
+    /// > then per-infohash 12-byte tuples: seeders, completed, leechers.
+    /// > "Up to about 74 torrents can be scraped at once."
+    ///
+    /// This spec pins the exact request bytes the client must put on the
+    /// wire.
+    #[test]
+    fn scrape_request_pins_wire_layout() {
+        let hashes = [
+            InfoHash::from_bytes([0xAB; 20]),
+            InfoHash::from_bytes([0xCD; 20]),
+        ];
+        let packet = scrape_request(CONN_ID, &hashes, TXID).unwrap();
+        assert_eq!(&packet[0..8], &CONN_ID.to_be_bytes());
+        assert_eq!(&packet[8..12], &2_u32.to_be_bytes());
+        assert_eq!(&packet[12..16], &TXID.to_be_bytes());
+        assert_eq!(&packet[16..36], &[0xAB; 20]);
+        assert_eq!(&packet[36..56], &[0xCD; 20]);
+        assert_eq!(packet.len(), 16 + 40);
+    }
+
+    /// BEP 15: "Up to about 74 torrents can be scraped at once." An empty
+    /// batch and an over-cap batch are typed errors, not wire mistakes.
+    #[test]
+    fn scrape_request_rejects_empty_and_over_cap_batches() {
+        let one = [InfoHash::from_bytes([0xAB; 20])];
+        assert!(scrape_request(CONN_ID, &[], TXID).is_err());
+        let over_cap: Vec<_> = (0..=MAX_SCRAPE_INFOHASHES)
+            .map(|n| InfoHash::from_bytes([u8::try_from(n % 251).unwrap_or(0); 20]))
+            .collect();
+        let err = scrape_request(CONN_ID, &over_cap, TXID).unwrap_err();
+        assert!(
+            matches!(err, Error::Tracker(ref msg) if msg.contains("74")),
+            "got {err}"
+        );
+        assert_eq!(one.len(), 1);
+    }
+
+    /// The scrape reply parses into one [`ScrapeStats`] tuple per requested
+    /// infohash, in request order, with the BEP 15 field order (seeders,
+    /// completed, leechers).
+    #[test]
+    fn parses_scrape_response() {
+        let packet = scrape_reply(TXID, &[(9, 42, 3), (1_000, 500, 2_000)]);
+        let parsed = parse_scrape_response(TXID, &packet).unwrap();
+        assert_eq!(parsed.stats.len(), 2);
+        assert_eq!(
+            parsed.stats[0],
+            ScrapeStats {
+                seeders: 9,
+                completed: 42,
+                leechers: 3,
+            }
+        );
+        assert_eq!(
+            parsed.stats[1],
+            ScrapeStats {
+                seeders: 1_000,
+                completed: 500,
+                leechers: 2_000,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_short_scrape_response() {
+        // Header only: a scrape of at least one infohash never legitimately
+        // answers with zero tuples.
+        let packet = scrape_reply(TXID, &[]);
+        let err = parse_scrape_response(TXID, &packet).unwrap_err();
+        assert!(matches!(err, Error::Tracker(_)), "got {err}");
+        // Ragged tail: a partial 12-byte tuple is a typed error.
+        let mut ragged = scrape_reply(TXID, &[(9, 42, 3)]);
+        ragged.extend_from_slice(&[0; 5]);
+        assert!(parse_scrape_response(TXID, &ragged).is_err());
+    }
+
+    #[test]
+    fn rejects_scrape_response_with_wrong_transaction_id() {
+        let packet = scrape_reply(0xDEAD_BEEF, &[(9, 42, 3)]);
+        let err = parse_scrape_response(TXID, &packet).unwrap_err();
+        assert!(
+            matches!(err, Error::Tracker(ref msg) if msg.contains("transaction id")),
+            "got {err}"
+        );
+    }
+
+    /// Builds a well-formed `IPv6` announce reply: the same 20-byte header
+    /// as the `IPv4` one, but the peer entries follow BEP 7's 18-byte
+    /// spelling.
+    fn announce_reply_v6(transaction_id: u32, peers: &[u8]) -> Vec<u8> {
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&ACTION_ANNOUNCE.to_be_bytes());
+        packet.extend_from_slice(&transaction_id.to_be_bytes());
+        packet.extend_from_slice(&1_800_u32.to_be_bytes());
+        packet.extend_from_slice(&3_u32.to_be_bytes());
+        packet.extend_from_slice(&9_u32.to_be_bytes());
+        packet.extend_from_slice(peers);
+        packet
+    }
+
+    /// Plan-fidelity pin: `ARCHITECTURE.md` §9, the **M1 (tracker)** row,
+    /// claims "compact peer lists (BEP 23/7)" — and BEP 15 §IPv6 defines
+    /// the announce reply over `IPv6` as
+    ///
+    /// > "the same structure as v4 ones, including the used action number
+    /// > except that the stride size of <IP address, TCP port> pairs in
+    /// > the response is 18 bytes instead of 6", the family "determined
+    /// > by the address family of the underlying UDP packet".
+    ///
+    /// This spec pins that the v6 reply parses into `peers6` while `peers`
+    /// stays empty — one family per datagram.
+    #[test]
+    fn parses_announce_response_v6() {
+        let mut peers = Vec::new();
+        peers.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        peers.extend_from_slice(&6_881_u16.to_be_bytes());
+        peers.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        peers.extend_from_slice(&6_882_u16.to_be_bytes());
+        let packet = announce_reply_v6(TXID, &peers);
+        let parsed = parse_announce_response_v6(TXID, &packet).unwrap();
+        assert_eq!(parsed.interval, 1_800);
+        assert_eq!(parsed.leechers, 3);
+        assert_eq!(parsed.seeders, 9);
+        assert_eq!(parsed.peers, []);
+        assert_eq!(parsed.peers6.len(), 2);
+        assert_eq!(
+            parsed.peers6[0],
+            SocketAddrV6::new(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1), 6_881, 0, 0)
+        );
+        assert_eq!(
+            parsed.peers6[1],
+            SocketAddrV6::new(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 2), 6_882, 0, 0)
+        );
+    }
+
+    #[test]
+    fn rejects_ragged_v6_announce_response() {
+        // A 17-byte tail is not a multiple of the 18-byte `IPv6` stride.
+        let mut packet = announce_reply_v6(TXID, &[]);
+        packet.extend_from_slice(&[0; 17]);
+        let err = parse_announce_response_v6(TXID, &packet).unwrap_err();
+        assert!(
+            matches!(err, Error::Tracker(ref msg) if msg.contains("multiple of 18")),
+            "got {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_v6_announce_response_with_wrong_transaction_id() {
+        let packet = announce_reply_v6(0xDEAD_BEEF, &[]);
+        let err = parse_announce_response_v6(TXID, &packet).unwrap_err();
+        assert!(
+            matches!(err, Error::Tracker(ref msg) if msg.contains("transaction id")),
+            "got {err}"
+        );
+    }
+
+    /// The client dispatches the reply parse on the tracker's address
+    /// family: an `IPv6` tracker's announce reply surfaces as `peers6`.
+    /// Skips gracefully where the sandbox has no `IPv6` loopback.
+    #[test]
+    fn loopback_announce_over_ipv6_round_trip() {
+        let Ok(server) = spawn_tracker_on("[::1]:0", |packet| {
+            let (action, txid) = request_fields(packet);
+            match action {
+                0 => {
+                    let mut reply = Vec::new();
+                    reply.extend_from_slice(&ACTION_CONNECT.to_be_bytes());
+                    reply.extend_from_slice(&txid.to_be_bytes());
+                    reply.extend_from_slice(&CONN_ID.to_be_bytes());
+                    reply
+                }
+                1 => {
+                    let mut peers = Vec::new();
+                    peers.extend_from_slice(&[
+                        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9,
+                    ]);
+                    peers.extend_from_slice(&6_881_u16.to_be_bytes());
+                    announce_reply_v6(txid, &peers)
+                }
+                _ => Vec::new(),
+            }
+        }) else {
+            eprintln!("skipping: no `IPv6` loopback on this host");
+            return;
+        };
+        let client =
+            UdpTrackerClient::connect(&format!("udp://{server}"), Duration::from_secs(2)).unwrap();
+        assert_eq!(client.server_addr(), server);
+
+        let response = client.announce(&sample_params()).unwrap();
+        assert_eq!(response.peers, []);
+        assert_eq!(response.peers6.len(), 1);
+        assert_eq!(
+            response.peers6[0],
+            SocketAddrV6::new(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 9), 6_881, 0, 0)
+        );
+    }
+
+    /// Trackers that do not implement scrape answer with the action-3
+    /// error reply, which surfaces as [`Error::Tracker`] exactly like the
+    /// announce path.
+    #[test]
+    fn loopback_scrape_round_trip() {
+        let server = spawn_tracker(|packet| {
+            let (action, txid) = request_fields(packet);
+            match action {
+                0 => {
+                    let mut reply = Vec::new();
+                    reply.extend_from_slice(&ACTION_CONNECT.to_be_bytes());
+                    reply.extend_from_slice(&txid.to_be_bytes());
+                    reply.extend_from_slice(&CONN_ID.to_be_bytes());
+                    reply
+                }
+                2 => scrape_reply(txid, &[(9, 42, 3), (1_000, 500, 2_000)]),
+                _ => Vec::new(),
+            }
+        });
+        let client =
+            UdpTrackerClient::connect(&format!("udp://{server}"), Duration::from_secs(2)).unwrap();
+        let hashes = [
+            InfoHash::from_bytes([0xAB; 20]),
+            InfoHash::from_bytes([0xCD; 20]),
+        ];
+        let response = client.scrape(&hashes).unwrap();
+        assert_eq!(response.stats.len(), 2);
+        assert_eq!(response.stats[0].seeders, 9);
+        assert_eq!(response.stats[0].completed, 42);
+        assert_eq!(response.stats[0].leechers, 3);
+        assert_eq!(response.stats[1].seeders, 1_000);
+    }
+
+    /// A tracker without scrape support answers action 3; the client
+    /// surfaces the tracker's message as a typed error.
+    #[test]
+    fn loopback_scrape_error_reply_becomes_typed_error() {
+        let server = spawn_tracker(|packet| {
+            let (action, txid) = request_fields(packet);
+            if action == 0 {
+                let mut reply = Vec::new();
+                reply.extend_from_slice(&ACTION_CONNECT.to_be_bytes());
+                reply.extend_from_slice(&txid.to_be_bytes());
+                reply.extend_from_slice(&CONN_ID.to_be_bytes());
+                reply
+            } else {
+                error_reply(txid, b"scrape unsupported")
+            }
+        });
+        let client =
+            UdpTrackerClient::connect(&format!("udp://{server}"), Duration::from_secs(2)).unwrap();
+        let hashes = [InfoHash::from_bytes([0xAB; 20])];
+        let err = client.scrape(&hashes).unwrap_err();
+        assert!(
+            matches!(err, Error::Tracker(ref msg) if msg.contains("scrape unsupported")),
             "got {err}"
         );
     }
