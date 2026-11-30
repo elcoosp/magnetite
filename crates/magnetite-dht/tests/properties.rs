@@ -11,139 +11,35 @@
 //! (values) — between two blocking [`DhtNode`]s, proving the crate named by
 //! the plan exists and speaks the protocol end-to-end. The properties then
 //! prove the codec round-trips and that arbitrary datagrams never panic.
+//!
+//! The generators are not local: every `arb_*` strategy comes from the
+//! shared `magnetite-strategies` crate, the exact definitions the `fuzz/`
+//! targets import. That is the **M4** row's acceptance criterion —
+//!
+//! > Library API hardening, fuzzing in CI (`cargo-fuzz`), semver checks |
+//! > Fuzz targets derived from `tests/properties.rs` strategies.
+//!
+//! — one source, two consumers: this suite and the `krpc_datagrams` fuzz
+//! target draw the same legal KRPC shapes, so nothing drifts between the
+//! property suite and the fuzzer.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::str::FromStr as _;
 use std::thread;
 use std::time::Duration;
 
 use proptest::prelude::*;
 
-use magnetite_dht::contact::{COMPACT_V4_LEN, Contact, parse_compact_nodes_v4};
-use magnetite_dht::krpc::{Message, Method, QueryArgs};
+use magnetite_dht::contact::{
+    COMPACT_V4_LEN, COMPACT_V6_LEN, Contact, parse_compact_nodes_v4, parse_compact_nodes_v6,
+};
+use magnetite_dht::krpc::{Message, Method};
 use magnetite_dht::node::DhtNode;
 use magnetite_dht::node_id::NodeId;
 use magnetite_dht::table::KBUCKET_SIZE;
-
-/// The DHT spec node-id fixture space: ids are fully arbitrary 20-byte
-/// values, like the proptest strategies below.
-fn arb_node_id() -> impl Strategy<Value = NodeId> {
-    proptest::collection::vec(any::<u8>(), 20)
-        .prop_map(|bytes| NodeId::from_bytes(bytes.try_into().expect("strategy fixes len at 20")))
-}
-
-/// A loopback contact with a deterministic address and a random id.
-fn arb_contact() -> impl Strategy<Value = Contact> {
-    (any::<u16>()).prop_map(|port| Contact {
-        id: NodeId::from_bytes([0; 20]),
-        addr: SocketAddr::from(([127, 0, 0, 1], port)),
-    })
-}
-
-/// A random IPv4 socket address (port kept in the ephemeral range so the
-/// wire encoding stays deterministic).
-fn arb_v4_addr() -> impl Strategy<Value = SocketAddr> {
-    (any::<u32>(), 1_u16..=u16::MAX)
-        .prop_map(|(bits, port)| SocketAddr::from((Ipv4Addr::from(bits), port)))
-}
-
-/// One KRPC query over the four known BEP 5 methods, with fully random ids.
-fn arb_query() -> impl Strategy<Value = Message<'static>> {
-    (
-        arb_transaction_id(),
-        arb_node_id(),
-        arb_node_id(),
-        any::<u16>(),
-        arb_token(),
-    )
-        .prop_map(|(txid, id, other, port, token)| {
-            let mut method_seed = 0_u8;
-            for (i, byte) in id.as_bytes().iter().enumerate() {
-                method_seed =
-                    method_seed.wrapping_add(byte.wrapping_add(u8::try_from(i).unwrap_or(0)));
-            }
-            let info_hash = *other.as_bytes();
-            match method_seed % 4 {
-                0 => Message::Query {
-                    transaction_id: txid,
-                    method: Method::Ping,
-                    args: QueryArgs::Ping { id },
-                },
-                1 => Message::Query {
-                    transaction_id: txid,
-                    method: Method::FindNode,
-                    args: QueryArgs::FindNode { id, target: other },
-                },
-                2 => Message::Query {
-                    transaction_id: txid,
-                    method: Method::GetPeers,
-                    args: QueryArgs::GetPeers { id, info_hash },
-                },
-                _ => Message::Query {
-                    transaction_id: txid,
-                    method: Method::AnnouncePeer,
-                    args: QueryArgs::AnnouncePeer {
-                        id,
-                        info_hash,
-                        port,
-                        token,
-                        implied_port: false,
-                    },
-                },
-            }
-        })
-}
-
-/// A random response carrying every optional BEP 5 field in random shape.
-fn arb_response() -> impl Strategy<Value = Message<'static>> {
-    (
-        arb_transaction_id(),
-        arb_node_id(),
-        arb_token(),
-        proptest::collection::vec(arb_v4_addr(), 0..8),
-        proptest::collection::vec(arb_contact(), 0..8),
-    )
-        .prop_map(|(txid, id, token, values, contacts)| {
-            Message::Response(magnetite_dht::krpc::Response {
-                transaction_id: txid,
-                id,
-                token: (!token.is_empty()).then_some(std::borrow::Cow::Owned(token)),
-                values,
-                values6: Vec::new(),
-                nodes: contacts,
-                nodes6: Vec::new(),
-            })
-        })
-}
-
-/// A random KRPC error reply.
-fn arb_error() -> impl Strategy<Value = Message<'static>> {
-    (arb_transaction_id(), 201_u32..=204, any::<u16>()).prop_map(|(txid, code, seed)| {
-        Message::Error {
-            transaction_id: txid,
-            code,
-            message: format!("generated error {seed}"),
-        }
-    })
-}
-
-fn arb_message() -> impl Strategy<Value = Message<'static>> {
-    prop_oneof![
-        3 => arb_query(),
-        3 => arb_response(),
-        1 => arb_error(),
-    ]
-}
-
-/// BEP 5 transaction ids ride as byte strings; the client generates 2 bytes.
-fn arb_transaction_id() -> impl Strategy<Value = std::borrow::Cow<'static, [u8]>> {
-    proptest::collection::vec(any::<u8>(), 1..=8).prop_map(std::borrow::Cow::Owned)
-}
-
-/// Announce tokens are opaque byte strings on the wire.
-fn arb_token() -> impl Strategy<Value = Vec<u8>> {
-    proptest::collection::vec(any::<u8>(), 0..=16)
-}
+use magnetite_strategies::dht::{
+    arb_compact_contacts_v4, arb_compact_contacts_v6, arb_krpc_message, arb_node_id,
+};
 
 /// Spawns `node` to answer exactly `events` datagrams on its socket and
 /// hands the node back for inspection afterwards.
@@ -281,10 +177,15 @@ fn unknown_methods_parse_and_garbage_is_typed_data() {
     );
 }
 
-/// The KRPC codec round-trips every message shape it parses.
+/// The KRPC codec round-trips every message shape it parses: queries over
+/// every method the strategy picks (known four plus the lenient unknown
+/// name), responses with every optional field family, and error replies.
+/// The strategy is the shared `arb_krpc_message` — the exact definition the
+/// `krpc_datagrams` fuzz target draws (the M4 row's "fuzz targets derived
+/// from `tests/properties.rs` strategies").
 #[test]
 fn krpc_messages_round_trip() {
-    proptest!(|(message in arb_message())| {
+    proptest!(|(message in arb_krpc_message())| {
         let wire = message
             .encode_to_vec()
             .expect("a valid message always encodes");
@@ -307,23 +208,35 @@ fn krpc_datagrams_never_panic() {
 }
 
 /// Compact node-info entries round-trip byte-exactly in the BEP 5 wire
-/// order: 20 id bytes, then 4 address bytes, then 2 port bytes.
+/// order: 20 id bytes, then 4 address bytes, then 2 port bytes. The
+/// contacts come from the shared `arb_compact_contacts_v4` strategy — the
+/// same definition the fuzz surface draws.
 #[test]
 fn compact_nodes_round_trip() {
-    proptest!(|(ports in proptest::collection::vec(any::<u16>(), 0..16), id_byte in any::<u8>())| {
+    proptest!(|(contacts in arb_compact_contacts_v4())| {
         let mut wire = Vec::new();
-        let mut contacts = Vec::new();
-        for (i, port) in ports.iter().enumerate() {
-            let mut id = [id_byte; 20];
-            id[0] = u8::try_from(i).unwrap_or(0);
-            let contact = Contact {
-                id: NodeId::from_bytes(id),
-                addr: SocketAddr::from(([192, 0, 2, u8::try_from(i % 251).unwrap_or(0)], *port | 1)),
-            };
-            wire.extend_from_slice(&magnetite_dht::contact::encode_compact_node(&contact).expect("v4 encodes"));
-            contacts.push(contact);
+        for contact in &contacts {
+            wire.extend_from_slice(&magnetite_dht::contact::encode_compact_node(contact).expect("v4 encodes"));
         }
         let parsed = parse_compact_nodes_v4(&wire).expect("26-byte entries parse");
+        prop_assert_eq!(parsed, contacts);
+    });
+}
+
+/// The dual-stack half of the same contract: 20 id bytes, then 16 address
+/// bytes, then 2 port bytes — the `nodes6` stride BEP 5 pins, exercised
+/// through the shared `arb_compact_contacts_v6` strategy the codec's
+/// `values6`/`nodes6` fields ride.
+#[test]
+fn compact_nodes_v6_round_trip() {
+    proptest!(|(contacts in arb_compact_contacts_v6())| {
+        let mut wire = Vec::new();
+        for contact in &contacts {
+            let entry = magnetite_dht::contact::encode_compact_node(contact).expect("v6 encodes");
+            assert_eq!(entry.len(), COMPACT_V6_LEN, "the IPv6 stride is pinned");
+            wire.extend_from_slice(&entry);
+        }
+        let parsed = parse_compact_nodes_v6(&wire).expect("38-byte entries parse");
         prop_assert_eq!(parsed, contacts);
     });
 }
