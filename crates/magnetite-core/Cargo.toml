@@ -149,5 +149,11 @@ required-features = ["utp-socket"]
 name = "stream_session"
 required-features = ["stream"]
 
+# The full-duplex PEX example rides the stream session's send seam over a
+# real TCP pair, so it needs the same runtime.
+[[example]]
+name = "pex_stream"
+required-features = ["stream"]
+
 [lints]
 workspace = true
