@@ -1,7 +1,8 @@
 //! # magnetite-core
 //!
 //! Magnet-first `BitTorrent` primitives: a zero-copy bencode codec, magnet URI
-//! parsing, `.torrent` metainfo handling with raw-slice infohashing, a
+//! parsing, `.torrent` metainfo handling with raw-slice infohashing — parse
+//! and construct alike, through [`metainfo::TorrentBuilder`] — a
 //! runtime-free UDP tracker client, the runtime-free peer wire protocol
 //! codec (BEP 10 handshake, BEP 3 message framing), the runtime-free piece
 //! downloader bookkeeping (piece fields, rarest-first picking, block
