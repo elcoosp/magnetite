@@ -5,9 +5,11 @@ The fuzz targets are the M4 row of `ARCHITECTURE.md` §9 made runnable:
 in CI (`cargo-fuzz`)"*. The derivation is structural, not aspirational:
 
 - The generators (`arb_value`, `arb_peer_message`, `arb_pex_message`,
-  `arb_ext_handshake`, `arb_utp_header`, …) live in the shared
+  `arb_ext_handshake`, `arb_utp_header`, the BEP 5 strategies in the
+  `dht` module, …) live in the shared
   [`crates/magnetite-strategies`](../crates/magnetite-strategies) crate.
-- The property suites (`crates/magnetite-core/tests/properties.rs`) import
+- The property suites (`crates/magnetite-core/tests/properties.rs`,
+  `crates/magnetite-dht/tests/properties.rs`) import
   those same strategies.
 - These targets import them too — plus a corpus-to-strategy bridge
   (`fuzz/src/lib.rs::draw`) that stretches the fuzzer's input bytes into a
@@ -30,6 +32,7 @@ in CI (`cargo-fuzz`)"*. The derivation is structural, not aspirational:
 | `session_pump` | `arb_peer_message`; `session_routes_never_panic` | hostile message streams route without panics |
 | `endgame_board` | the seeded operation tuples; `endgame_bookkeeping_never_panics` | ledger guards hold; queries stay total; the chase cap holds |
 | `piece_verify` | the seeded (hashes, index, bytes) triples; `verification_never_panics` | verdicts or typed errors, never panics |
+| `krpc_datagrams` | `dht::arb_krpc_message`, `dht::arb_compact_contacts_v4/v6`; `krpc_messages_round_trip`, `krpc_datagrams_never_panic`, `compact_nodes_round_trip`, `compact_nodes_v6_round_trip` | KRPC datagrams and compact contacts never panic; legal shapes round-trip |
 
 ## Running locally
 
