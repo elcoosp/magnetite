@@ -88,8 +88,50 @@ proptest! {
         let transaction_id = 0x1234_5678_u32;
         let _ = tracker::parse_connect_response(transaction_id, &input);
         let _ = tracker::parse_announce_response(transaction_id, &input);
+        let _ = tracker::parse_announce_response_v6(transaction_id, &input);
+        let _ = tracker::parse_scrape_response(transaction_id, &input);
         let _ = tracker::parse_compact_peers_v4(&input);
         let _ = tracker::parse_compact_peers_v6(&input);
+    }
+
+    #[test]
+    fn scrape_requests_round_trip(
+        connection_id in any::<i64>(),
+        transaction_id in any::<u32>(),
+        info_hashes in proptest::collection::vec(arb_byte_array20(), 1..8),
+    ) {
+        let hashes: Vec<_> = info_hashes.iter().copied().map(InfoHash::from_bytes).collect();
+        let packet = tracker::scrape_request(connection_id, &hashes, transaction_id)?;
+        prop_assert_eq!(packet.len(), 16 + 20 * hashes.len());
+        prop_assert_eq!(&packet[0..8], &connection_id.to_be_bytes());
+        prop_assert_eq!(&packet[8..12], &2_u32.to_be_bytes());
+        prop_assert_eq!(&packet[12..16], &transaction_id.to_be_bytes());
+        for (hash, bytes) in hashes.iter().zip(packet[16..].chunks_exact(20)) {
+            prop_assert_eq!(hash.as_bytes(), bytes);
+        }
+    }
+
+    #[test]
+    fn scrape_responses_round_trip(
+        transaction_id in any::<u32>(),
+        tuples in proptest::collection::vec((any::<u32>(), any::<u32>(), any::<u32>()), 1..16),
+    ) {
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&2_u32.to_be_bytes());
+        packet.extend_from_slice(&transaction_id.to_be_bytes());
+        for &(seeders, completed, leechers) in &tuples {
+            packet.extend_from_slice(&seeders.to_be_bytes());
+            packet.extend_from_slice(&completed.to_be_bytes());
+            packet.extend_from_slice(&leechers.to_be_bytes());
+        }
+
+        let parsed = tracker::parse_scrape_response(transaction_id, &packet)?;
+        prop_assert_eq!(parsed.stats.len(), tuples.len());
+        for (stats, &(seeders, completed, leechers)) in parsed.stats.iter().zip(&tuples) {
+            prop_assert_eq!(stats.seeders, seeders);
+            prop_assert_eq!(stats.completed, completed);
+            prop_assert_eq!(stats.leechers, leechers);
+        }
     }
 
     #[test]
@@ -129,6 +171,33 @@ proptest! {
         prop_assert_eq!(parsed.leechers, leechers);
         prop_assert_eq!(parsed.seeders, seeders);
         prop_assert_eq!(parsed.peers.len(), peers_len / 6);
+    }
+
+    #[test]
+    fn announce_responses_v6_round_trip(
+        transaction_id in any::<u32>(),
+        interval in any::<u32>(),
+        leechers in any::<u32>(),
+        seeders in any::<u32>(),
+        raw_peers in proptest::collection::vec(any::<u8>(), 0..72),
+    ) {
+        // BEP 15 §IPv6: the announce reply over `IPv6` keeps the v4 layout
+        // but strides the peer entries at 18 bytes (BEP 7).
+        let peers_len = raw_peers.len() - raw_peers.len() % 18;
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&1_u32.to_be_bytes());
+        packet.extend_from_slice(&transaction_id.to_be_bytes());
+        packet.extend_from_slice(&interval.to_be_bytes());
+        packet.extend_from_slice(&leechers.to_be_bytes());
+        packet.extend_from_slice(&seeders.to_be_bytes());
+        packet.extend_from_slice(&raw_peers[..peers_len]);
+
+        let parsed = tracker::parse_announce_response_v6(transaction_id, &packet)?;
+        prop_assert_eq!(parsed.interval, interval);
+        prop_assert_eq!(parsed.leechers, leechers);
+        prop_assert_eq!(parsed.seeders, seeders);
+        prop_assert_eq!(parsed.peers.len(), 0);
+        prop_assert_eq!(parsed.peers6.len(), peers_len / 18);
     }
 
     #[test]
