@@ -16,58 +16,15 @@
 //! ```
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 
-use magnetite_core::bencode::{self, Value};
 use magnetite_core::downloader::{PieceField, PieceStrategy};
 use magnetite_core::infohash::InfoHash;
-use magnetite_core::metainfo::MetaInfo;
+use magnetite_core::metainfo::{MetaInfo, TorrentBuilder};
 use magnetite_core::peer_wire::{Handshake, Message};
 use magnetite_core::session::SessionEvent;
 use magnetite_core::session_stream::{StreamConfig, StreamSession};
-use sha1::{Digest, Sha1};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-
-/// Bencode-encoded BEP 3 metainfo for an 8-piece, 16 KiB-per-piece torrent:
-/// small enough to run in milliseconds, large enough to exercise multi-block
-/// piece assembly and the pipeline cap.
-fn metainfo_bytes(content: &[u8]) -> Vec<u8> {
-    let piece_length = 16_384_u32;
-    let mut pieces = Vec::new();
-    for chunk in content.chunks(piece_length as usize) {
-        let digest: [u8; 20] = Sha1::digest(chunk).into();
-        pieces.extend_from_slice(&digest);
-    }
-    let value = Value::Dict(BTreeMap::from([
-        (
-            Cow::Borrowed(b"announce".as_slice()),
-            Value::Bytes(Cow::Borrowed(b"udp://tracker.example:1337/announce")),
-        ),
-        (
-            Cow::Borrowed(b"info".as_slice()),
-            Value::Dict(BTreeMap::from([
-                (
-                    Cow::Borrowed(b"length".as_slice()),
-                    Value::Int(i64::try_from(content.len()).unwrap_or(i64::MAX)),
-                ),
-                (
-                    Cow::Borrowed(b"name".as_slice()),
-                    Value::Bytes(Cow::Borrowed(b"magnetite-stream-demo.bin")),
-                ),
-                (
-                    Cow::Borrowed(b"piece length".as_slice()),
-                    Value::Int(i64::from(piece_length)),
-                ),
-                (
-                    Cow::Borrowed(b"pieces".as_slice()),
-                    Value::Bytes(Cow::Owned(pieces)),
-                ),
-            ])),
-        ),
-    ]));
-    bencode::encode_to_vec(&value).unwrap_or_default()
-}
 
 /// Deterministic payload: byte `i` is `(i * 13) % 251`.
 fn payload(len: usize) -> Vec<u8> {
@@ -160,7 +117,11 @@ async fn main() {
     let (piece_count, piece_length) = (8_u32, 16_384_u32);
     let total = u64::from(piece_count) * u64::from(piece_length);
     let content = payload(usize::try_from(total).unwrap_or(usize::MAX));
-    let raw = metainfo_bytes(&content);
+    let raw = TorrentBuilder::single_file("magnetite-stream-demo.bin", 20_000, content.as_slice())
+        .announce("udp://tracker.example:1337/announce")
+        .build()
+        .expect("the demo torrent builds")
+        .bytes;
     let meta = MetaInfo::parse(&raw).expect("the generated metainfo is valid");
     println!(
         "torrent: {} \u{b7} {} bytes \u{d7} {} \u{d7} {} bytes",
