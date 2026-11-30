@@ -15,6 +15,19 @@
 //! the never-panic properties complement them with raw arbitrary bytes.
 //! Fuzz targets do both: seeded structured draws via the strategies, and
 //! the fuzzer's raw input bytes straight into the parsers.
+//!
+//! The crate grew a second consumer with `magnetite-dht`: the [`dht`]
+//! module holds the BEP 5 strategies its property suite and the
+//! `krpc_datagrams` fuzz target share, re-exported here so both import
+//! paths spell the same definitions.
+
+pub mod dht;
+
+pub use dht::{
+    arb_compact_contacts_v4, arb_compact_contacts_v6, arb_contact, arb_krpc_error,
+    arb_krpc_message, arb_krpc_query, arb_krpc_response, arb_node_id, arb_token,
+    arb_transaction_id, arb_v4_socket_addr, arb_v6_socket_addr,
+};
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
