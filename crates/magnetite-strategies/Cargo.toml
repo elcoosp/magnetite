@@ -12,8 +12,24 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+# The BEP 5 strategies in the `dht` module produce the DHT crate's typed
+# shapes (`krpc::Message`, `Contact`, `NodeId`), so the strategies crate
+# depends on it exactly like it does on `magnetite-core` — one source of
+# generated inputs, both consumers (property suites, fuzz targets) import
+# the same definitions.
 magnetite-core = { workspace = true }
+magnetite-dht = { workspace = true }
 proptest = { workspace = true }
+
+[dev-dependencies]
+# The strategies bench draws legal shapes and drives them through the
+# KRPC codec, the corpus-generation cost the fuzz smoke pays per input.
+criterion = { workspace = true }
+magnetite-dht = { workspace = true }
+
+[[bench]]
+name = "strategies"
+harness = false
 
 [lints]
 workspace = true
