@@ -21,53 +21,12 @@
 //! ```
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 
-use magnetite_core::bencode::{self, Value};
 use magnetite_core::downloader::PieceStrategy;
 use magnetite_core::error::{Error, Result};
+use magnetite_core::metainfo::TorrentBuilder;
 use magnetite_core::peer_wire::{Handshake, Message};
 use magnetite_core::session::{ServeDecision, SessionEvent, SessionPump};
-use sha1::{Digest, Sha1};
-
-/// Bencode-encoded BEP 3 metainfo for a two-piece, 40_000-byte torrent —
-/// the same shape the session demos build.
-fn metainfo_bytes(content: &[u8]) -> Vec<u8> {
-    let piece_length = 20_000_u32;
-    let mut pieces = Vec::new();
-    for chunk in content.chunks(usize::try_from(piece_length).unwrap_or(1)) {
-        let digest: [u8; 20] = Sha1::digest(chunk).into();
-        pieces.extend_from_slice(&digest);
-    }
-    let value = Value::Dict(BTreeMap::from([
-        (
-            Cow::Borrowed(b"announce".as_slice()),
-            Value::Bytes(Cow::Borrowed(b"udp://tracker.example:1337/announce")),
-        ),
-        (
-            Cow::Borrowed(b"info".as_slice()),
-            Value::Dict(BTreeMap::from([
-                (
-                    Cow::Borrowed(b"length".as_slice()),
-                    Value::Int(i64::try_from(content.len()).unwrap_or(i64::MAX)),
-                ),
-                (
-                    Cow::Borrowed(b"name".as_slice()),
-                    Value::Bytes(Cow::Borrowed(b"magnetite-forward-compat-demo.bin")),
-                ),
-                (
-                    Cow::Borrowed(b"piece length".as_slice()),
-                    Value::Int(i64::from(piece_length)),
-                ),
-                (
-                    Cow::Borrowed(b"pieces".as_slice()),
-                    Value::Bytes(Cow::Owned(pieces)),
-                ),
-            ])),
-        ),
-    ]));
-    bencode::encode_to_vec(&value).expect("the generated dict encodes")
-}
 
 /// The forward-compat event handler an embedder ships: named arms for the
 /// shipped variants, one catch-all for whatever the wire grows next.
@@ -138,7 +97,15 @@ fn main() -> Result<()> {
         .map(|offset| u8::try_from(offset % 251).unwrap_or(0))
         .collect();
     let total = u64::try_from(content.len()).unwrap_or(u64::MAX);
-    let raw = metainfo_bytes(&content);
+    let raw = TorrentBuilder::single_file(
+        "magnetite-forward-compat-demo.bin",
+        20_000,
+        content.as_slice(),
+    )
+    .announce("udp://tracker.example:1337/announce")
+    .build()
+    .expect("the demo torrent builds")
+    .bytes;
     let meta =
         magnetite_core::metainfo::MetaInfo::parse(&raw).expect("the generated metainfo is valid");
     println!(
