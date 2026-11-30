@@ -16,45 +16,10 @@
 
 use std::borrow::Cow;
 
-use magnetite_core::bencode::{self, Value};
 use magnetite_core::downloader::{BlockPlan, PieceField, PieceStrategy};
-use magnetite_core::metainfo::MetaInfo;
+use magnetite_core::metainfo::{MetaInfo, TorrentBuilder};
 use magnetite_core::peer_wire::Message;
 use magnetite_core::session::{SessionEvent, SessionPump};
-use sha1::{Digest, Sha1};
-use std::collections::BTreeMap;
-
-/// Bencode-encoded BEP 3 metainfo for a two-piece, 40_000-byte torrent.
-fn metainfo_bytes(content: &[u8]) -> Vec<u8> {
-    let piece_length = 20_000_u32;
-    let mut pieces = Vec::new();
-    for chunk in content.chunks(piece_length as usize) {
-        let digest: [u8; 20] = Sha1::digest(chunk).into();
-        pieces.extend_from_slice(&digest);
-    }
-    let value = Value::Dict(BTreeMap::from([(
-        Cow::Borrowed(b"info".as_slice()),
-        Value::Dict(BTreeMap::from([
-            (
-                Cow::Borrowed(b"length".as_slice()),
-                Value::Int(i64::try_from(content.len()).unwrap_or(i64::MAX)),
-            ),
-            (
-                Cow::Borrowed(b"name".as_slice()),
-                Value::Bytes(Cow::Borrowed(b"magnetite-requeue-demo.bin")),
-            ),
-            (
-                Cow::Borrowed(b"piece length".as_slice()),
-                Value::Int(i64::from(piece_length)),
-            ),
-            (
-                Cow::Borrowed(b"pieces".as_slice()),
-                Value::Bytes(Cow::Owned(pieces)),
-            ),
-        ])),
-    )]));
-    bencode::encode_to_vec(&value).unwrap_or_default()
-}
 
 /// The payload a fake peer serves: piece `p`, offset `o` is `(11p + o) % 251`.
 fn payload(piece_count: u32, piece_length: u32) -> Vec<u8> {
@@ -106,7 +71,10 @@ fn main() {
     let (piece_count, piece_length) = (2_u32, 20_000_u32);
     let content = payload(piece_count, piece_length);
     let total = content.len() as u64;
-    let raw = metainfo_bytes(&content);
+    let raw = TorrentBuilder::single_file("magnetite-requeue-demo.bin", 20_000, content.as_slice())
+        .build()
+        .expect("the demo torrent builds")
+        .bytes;
     let meta = MetaInfo::parse(&raw).expect("the generated metainfo is valid");
     println!(
         "torrent: {} · {} bytes · {} × {} bytes",
