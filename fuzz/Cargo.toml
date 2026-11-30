@@ -11,6 +11,10 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 magnetite-core = { path = "../crates/magnetite-core" }
+# The `krpc_datagrams` target drives the DHT crate's codec and contact
+# parsers, so the BEP 5 surface rides the same dependency the shared
+# strategies module draws its types from.
+magnetite-dht = { path = "../crates/magnetite-dht" }
 # The targets' structured generators are the exact strategies the property
 # suites use — the M4 row's "fuzz targets derived from tests/properties.rs
 # strategies", enforced by the dependency instead of by copy-paste.
@@ -78,6 +82,15 @@ bench = false
 [[bin]]
 name = "piece_verify"
 path = "fuzz_targets/piece_verify.rs"
+test = false
+doc = false
+bench = false
+
+# The BEP 5 KRPC codec and compact contact parsers: the DHT crate's
+# adversarial datagram surface, the last wire edge without a target.
+[[bin]]
+name = "krpc_datagrams"
+path = "fuzz_targets/krpc_datagrams.rs"
 test = false
 doc = false
 bench = false
