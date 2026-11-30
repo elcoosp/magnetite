@@ -83,11 +83,13 @@ Both outputs are the exact assertions pinned by the end-to-end tests in
 - **Magnet URIs that round-trip** — BEP 9 parsing of hex and base32 `xt` infohashes,
   deduplicated `tr`/`ws`/`x.pe` values, unknown parameters preserved, and a `Display`
   implementation that re-serializes canonically (`crates/magnetite-core/src/magnet.rs`).
-- **UDP tracker client, runtime-free** — BEP 15 connect/announce handshake over plain
-  `std::net` with read/write timeouts, BEP 23 compact `IPv4` and BEP 7 compact `IPv6`
-  peer-list parsing, transaction-id validation, and action-3 tracker errors surfaced in the
-  same typed taxonomy; request/reply parsing stays allocation-bounded
-  (`crates/magnetite-core/src/tracker.rs`).
+- **UDP tracker client, runtime-free** — BEP 15 connect/announce/scrape handshake over plain
+  `std::net` with read/write timeouts: up to 74 infohashes per scrape answered with one
+  `(seeders, completed, leechers)` tuple per swarm, announce replies parsed with the peer
+  stride BEP 15 §IPv6 pins (BEP 23 compact `IPv4` and BEP 7 compact `IPv6` peer lists,
+  dispatched on the tracker's address family), transaction-id validation, and action-3
+  tracker errors surfaced in the same typed taxonomy; request/reply parsing stays
+  allocation-bounded (`crates/magnetite-core/src/tracker.rs`).
 - **Peer wire framing and downloader bookkeeping, runtime-free** — BEP 10 handshake and BEP 3
   message framing sliced out of stream chunks with unknown message ids preserved
   (`crates/magnetite-core/src/peer_wire.rs`), and the downloader heart the socket pumps
@@ -231,6 +233,9 @@ locally with `cargo bench -p magnetite-core`.
 | tracker announce-response parse | 320 B, 50 peers | 7.5 GiB/s | 39.7 ns |
 | tracker announce-response parse | 3,032 B, 502 peers | 12.4 GiB/s | 228.5 ns |
 | compact peer list parse | 6,144 B, 1,024 peers | 14.7 GiB/s | 388.6 ns |
+| tracker scrape-request build | 1,496 B, 74 infohashes | 12.6 GiB/s | 110.2 ns |
+| tracker scrape-response parse | 896 B, 74 swarms | 9.6 GiB/s | 86.7 ns |
+| announce response parse (IPv6) | 920 B, 50 peers | 11.0 GiB/s | 77.6 ns |
 | bitfield parse | 2,048 B, 16,384 pieces | 543 MiB/s | 3.60 µs |
 | availability add-peer | 2,048 B bitfield | 65.6 MiB/s | 29.8 µs |
 | rarest-first pick | 16,384 pieces | 84.9 MiB/s | 23.0 µs |
