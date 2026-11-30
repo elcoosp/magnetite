@@ -25,6 +25,7 @@ categories = ["network-programming", "parser-implementations"]
 # against crates.io at bootstrap time; Dependabot keeps them fresh weekly.
 [workspace.dependencies]
 magnetite-core = { path = "crates/magnetite-core", version = "0.8.0" }
+magnetite-dht = { path = "crates/magnetite-dht", version = "0.8.0" }
 magnetite-strategies = { path = "crates/magnetite-strategies", version = "0.8.0" }
 anyhow = "1.0.104"
 assert_cmd = "2.2.2"
