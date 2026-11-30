@@ -28,9 +28,13 @@ use magnetite_core::tracker::{AnnounceParams, Event, UdpTrackerClient};
 /// Answers BEP 15 on the socket the way a tracker does: action 0 (connect,
 /// echoing the transaction id, minting a connection id), then action 1
 /// (announce, with an interval, leecher/seed counts, and two compact
-/// `IPv4` peers). Errors never kill the thread — a datagram the demo's
-/// client never sent is ignored, mirroring how trackers stay alive.
+/// peers). The peer entries follow the socket's address family — 6-byte
+/// `IPv4:port` pairs (BEP 23) on an `IPv4` socket, 18-byte pairs (BEP 7)
+/// on an `IPv6` socket, exactly the family rule BEP 15 §IPv6 pins. Errors
+/// never kill the thread — a datagram the demo's client never sent is
+/// ignored, mirroring how trackers stay alive.
 fn serve_tracker(socket: &UdpSocket) {
+    let is_v6 = socket.local_addr().is_ok_and(|addr| addr.is_ipv6());
     loop {
         let mut datagram = [0_u8; 98];
         let Ok((len, from)) = socket.recv_from(&mut datagram) else {
@@ -52,19 +56,48 @@ fn serve_tracker(socket: &UdpSocket) {
                 out.extend_from_slice(&0x4A4D_454E_5450_4F52_i64.to_be_bytes());
                 out
             }
-            // Announce: interval 30 s, 1 leecher, 2 seeders, two compact
-            // IPv4 peers (BEP 23), the wire shape the client parses.
+            // Announce: interval 30 s, 1 leecher, 2 seeders, and two
+            // compact peers in the socket family's stride — the wire shape
+            // the client parses.
             1 => {
-                let mut out = Vec::with_capacity(20 + 12);
+                let entry_len = usize::from(is_v6) * 12 + 6;
+                let mut out = Vec::with_capacity(20 + 2 * entry_len);
                 out.extend_from_slice(&1_u32.to_be_bytes());
                 out.extend_from_slice(&transaction_id.to_be_bytes());
                 out.extend_from_slice(&30_u32.to_be_bytes());
                 out.extend_from_slice(&1_u32.to_be_bytes());
                 out.extend_from_slice(&2_u32.to_be_bytes());
-                out.extend_from_slice(&[198, 51, 100, 2]);
-                out.extend_from_slice(&6_881_u16.to_be_bytes());
-                out.extend_from_slice(&[198, 51, 100, 3]);
-                out.extend_from_slice(&6_882_u16.to_be_bytes());
+                // 2001:0db8::2 and 2001:0db8::3 under `IPv6`, or
+                // 198.51.100.2 and 198.51.100.3 under `IPv4` (RFC 5737
+                // documentation addresses either way), ports 6881/6882.
+                if is_v6 {
+                    for host in 2..4_u16 {
+                        out.extend_from_slice(&[
+                            0x20,
+                            0x01,
+                            0x0d,
+                            0xb8,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            u8::try_from(host).unwrap_or(0),
+                        ]);
+                        out.extend_from_slice(&(6_879_u16 + host).to_be_bytes());
+                    }
+                } else {
+                    out.extend_from_slice(&[198, 51, 100, 2]);
+                    out.extend_from_slice(&6_881_u16.to_be_bytes());
+                    out.extend_from_slice(&[198, 51, 100, 3]);
+                    out.extend_from_slice(&6_882_u16.to_be_bytes());
+                }
                 out
             }
             // Tracker-side error (action 3) is what the client surfaces as
@@ -123,6 +156,33 @@ fn main() -> Result<(), magnetite_core::Error> {
         "announce  : completed — the roster still answers ({})",
         reply.peers.len()
     );
+
+    // 5. Announce over `IPv6` when the host has a loopback: BEP 15 §IPv6
+    //    keeps the request layout (the 32-bit IP field stays 0) and strides
+    //    the reply's peer entries at 18 bytes (BEP 7) — the client parses
+    //    those into `peers6`. Sandboxes without an `IPv6` loopback skip
+    //    this leg.
+    match UdpSocket::bind("[::1]:0") {
+        Ok(socket6) => {
+            let addr6 = socket6.local_addr().expect("the bound port is known");
+            thread::spawn(move || serve_tracker(&socket6));
+            println!("tracker   : fake BEP 15 peer listening on {addr6}");
+            let client6 = UdpTrackerClient::connect(
+                &format!("udp://{addr6}/announce"),
+                Duration::from_secs(2),
+            )?;
+            let reply6 = client6.announce(&params)?;
+            println!(
+                "announce  : over `IPv6` — re-announce in {} s, {} `IPv6` peer(s)",
+                reply6.interval,
+                reply6.peers6.len()
+            );
+            for peer in &reply6.peers6 {
+                println!("  peer     : {peer}");
+            }
+        }
+        Err(_) => println!("announce  : over `IPv6` — skipped (no `IPv6` loopback on this host)"),
+    }
 
     println!("done      : connect + two announces, no network beyond loopback");
     Ok(())
