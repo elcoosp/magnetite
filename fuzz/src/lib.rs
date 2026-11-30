@@ -92,6 +92,9 @@ mod tests {
         let _ = draw(magnetite_strategies::arb_utp_header(), b"");
         let _ = draw(magnetite_strategies::arb_byte_array20(), b"");
         let _ = draw(magnetite_strategies::arb_bytes(), b"");
+        let _ = draw(magnetite_strategies::dht::arb_krpc_message(), b"");
+        let _ = draw(magnetite_strategies::dht::arb_compact_contacts_v4(), b"");
+        let _ = draw(magnetite_strategies::dht::arb_compact_contacts_v6(), b"");
         let _ = draw(10_u8.., b"");
         let _ = draw(
             (
