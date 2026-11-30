@@ -157,7 +157,59 @@ fn bench_stream_session(c: &mut Criterion) {
             BatchSize::SmallInput,
         );
     });
+    // The send seam's per-frame cost: encoding a BEP 10 extended
+    // handshake (the frame full-duplex PEX composes) and writing it to a
+    // peer that only drains — the write half `step` does not own.
+    let handshake: std::borrow::Cow<'_, [u8]> =
+        std::borrow::Cow::Owned(magnetite_core::pex::ExtHandshake::advertising_pex(7).encode());
+    let frame_len = {
+        let mut frame = Vec::new();
+        Message::Extended {
+            ext_id: 0,
+            payload: handshake.clone(),
+        }
+        .encode_into(&mut frame);
+        frame.len() as u64
+    };
+    let message = Message::Extended {
+        ext_id: 0,
+        payload: handshake,
+    };
+    let (peer_tx, session_rx) = tokio::io::duplex(64 * 1024);
+    let (session_tx, peer_rx) = tokio::io::duplex(64 * 1024);
+    rt.spawn(drain_peer(peer_rx, peer_tx, info_hash));
+    let config = StreamConfig::new(hashes, DOWNLOAD_PIECES, DOWNLOAD_PIECE_LEN, total);
+    let mut session = rt
+        .block_on(StreamSession::handshake(
+            session_rx,
+            session_tx,
+            info_hash,
+            *b"-qB4550-magnetite-x!",
+            &config,
+        ))
+        .unwrap();
+    group.throughput(Throughput::Bytes(frame_len));
+    group.bench_function("stream/send-extended-handshake", |b| {
+        b.iter(|| rt.block_on(session.send_message(black_box(&message))));
+    });
+
     group.finish();
+}
+
+/// A peer that writes its handshake once and then discards everything the
+/// session sends: the send seam's cost is the encode + write, not the
+/// peer's judgment.
+async fn drain_peer(
+    mut rx: tokio::io::DuplexStream,
+    mut tx: tokio::io::DuplexStream,
+    info_hash: magnetite_core::infohash::InfoHash,
+) {
+    let mut their_hs = [0_u8; 68];
+    rx.read_exact(&mut their_hs).await.unwrap();
+    let hs = Handshake::new(info_hash, *b"-qB4550-magnetite-z!");
+    tx.write_all(&hs.encode()).await.unwrap();
+    let mut sink = [0_u8; 1024];
+    while rx.read(&mut sink).await.is_ok() {}
 }
 
 criterion_group!(benches, bench_stream_session);
