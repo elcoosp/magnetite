@@ -19,52 +19,10 @@
 //! $ cargo run -p magnetite-core --example shared_digests
 //! ```
 
-use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use magnetite_core::bencode::{self, Value};
-use magnetite_core::metainfo::MetaInfo;
+use magnetite_core::metainfo::{MetaInfo, TorrentBuilder};
 use magnetite_core::verify::PieceVerifier;
-use sha1::{Digest, Sha1};
-
-/// Bencode-encoded BEP 3 metainfo for a six-piece, 49_152-byte torrent.
-fn metainfo_bytes(content: &[u8]) -> Vec<u8> {
-    let piece_length = 8_192_u32;
-    let mut pieces = Vec::new();
-    for chunk in content.chunks(piece_length as usize) {
-        let digest: [u8; 20] = Sha1::digest(chunk).into();
-        pieces.extend_from_slice(&digest);
-    }
-    let value = Value::Dict(BTreeMap::from([
-        (
-            Cow::Borrowed(b"announce".as_slice()),
-            Value::Bytes(Cow::Borrowed(b"udp://tracker.example:1337/announce")),
-        ),
-        (
-            Cow::Borrowed(b"info".as_slice()),
-            Value::Dict(BTreeMap::from([
-                (
-                    Cow::Borrowed(b"length".as_slice()),
-                    Value::Int(i64::try_from(content.len()).unwrap_or(i64::MAX)),
-                ),
-                (
-                    Cow::Borrowed(b"name".as_slice()),
-                    Value::Bytes(Cow::Borrowed(b"magnetite-demo.bin")),
-                ),
-                (
-                    Cow::Borrowed(b"piece length".as_slice()),
-                    Value::Int(i64::from(piece_length)),
-                ),
-                (
-                    Cow::Borrowed(b"pieces".as_slice()),
-                    Value::Bytes(Cow::Owned(pieces)),
-                ),
-            ])),
-        ),
-    ]));
-    bencode::encode_to_vec(&value).unwrap_or_default()
-}
 
 /// The payload a peer serves: piece `p`, offset `o` holds `(11p + o) % 251` —
 /// the same deterministic pattern the other demos use.
@@ -84,7 +42,11 @@ fn main() {
     let piece_count = 6_u32;
     let piece_length = 8_192_u32;
     let content = Arc::new(payload(piece_count, piece_length));
-    let raw = metainfo_bytes(&content);
+    let raw = TorrentBuilder::single_file("magnetite-demo.bin", 20_000, content.as_slice())
+        .announce("udp://tracker.example:1337/announce")
+        .build()
+        .expect("the demo torrent builds")
+        .bytes;
     let meta = MetaInfo::parse(&raw).expect("the generated torrent parses");
     println!("parsed : infohash {}, {piece_count} pieces", meta.info_hash);
 
