@@ -1,6 +1,6 @@
 [package]
 name = "magnetite-dht"
-description = "BEP 5 DHT groundwork: KRPC codec, Kademlia routing table, and a blocking UDP node"
+description = "BEP 5 DHT: KRPC codec, Kademlia routing table, a blocking UDP node, and an async session engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -30,6 +30,11 @@ tokio = { workspace = true, optional = true }
 # rides along (`async_tokio`); the sync benches never touch it.
 criterion = { workspace = true, features = ["async_tokio"] }
 proptest = { workspace = true }
+# The property suite's KRPC and contact generators live in the shared
+# strategies crate's `dht` module — the exact definitions the `fuzz/`
+# targets import (the M4 row's "fuzz targets derived from
+# tests/properties.rs strategies": one source, two consumers).
+magnetite-strategies = { workspace = true }
 tokio = { workspace = true }
 
 [features]
