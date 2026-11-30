@@ -1,4 +1,7 @@
-//! `.torrent` metainfo parsing (BEP 3) with raw-slice infohashing.
+//! `.torrent` metainfo parsing (BEP 3) with raw-slice infohashing — and
+//! the construction half of the same contract: [`TorrentBuilder`] turns
+//! payload bytes into canonical, parseable metainfo, so consumers never
+//! hand-assemble `Value` dicts or re-derive piece digests.
 //!
 //! The infohash is SHA-1 over the bytes of the `info` dictionary exactly as
 //! they appear in the file. The decoder records that entry's byte span
@@ -6,7 +9,10 @@
 //! needs no re-encode. For spec-compliant torrents — whose dictionaries are
 //! already byte-sorted — the digest is identical to hashing a canonical
 //! re-encoding, and for the rare non-canonical ones it is the same value
-//! every mainstream client computes.
+//! every mainstream client computes. The builder emits exactly those
+//! byte-sorted dictionaries, and `build` re-parses its own output through
+//! [`MetaInfo::parse`], so construction, validation, and infohashing share
+//! one code path instead of three drifting ones.
 //!
 //! The per-piece digest table is a shared [`Arc<[u8]>`]: the parse
 //! allocates it once, clones of the metainfo share it by reference count,
@@ -14,13 +20,17 @@
 //! [`crate::verify::PieceVerifier::from_shared`] — the piece-sharing pass
 //! `ARCHITECTURE.md` §7 pinned as an open M1 optimization target.
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use sha1::{Digest, Sha1};
 
 use crate::bencode::{self, Value};
+use crate::downloader::MAX_PIECES;
 use crate::error::{Error, Result};
 use crate::infohash::InfoHash;
+use crate::magnet::MagnetUri;
 
 /// The `info` dictionary of a torrent: single-file or multi-file layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +182,477 @@ impl MetaInfo {
                 Arc::clone(pieces)
             }
         }
+    }
+}
+
+/// A BEP 3 metainfo under construction: payload bytes in, canonical
+/// `.torrent` bytes out.
+///
+/// The builder owns the work every consumer previously hand-rolled — the
+/// `Value::Dict` scaffolding, the per-chunk SHA-1 loop that derives the
+/// `pieces` table, and the byte-sorted dict order canonical bencode
+/// wants. `build` re-parses its own output through [`MetaInfo::parse`],
+/// so the infohash, the digest table, and every derived total come from
+/// the same validated path parsing uses; a builder whose output failed to
+/// parse would be a bug, not a contract.
+///
+/// Rejections are the parse boundary's own rules, applied one step
+/// earlier: a zero piece length, a payload too small to tile into one
+/// piece, and paths that cannot address a file are typed
+/// [`Error::Metainfo`] values before any bytes are emitted.
+///
+/// ```no_run
+/// use magnetite_core::metainfo::TorrentBuilder;
+///
+/// let iso_bytes = vec![0_u8; 262_144];
+/// let built = TorrentBuilder::single_file("ubuntu.iso", 262_144, iso_bytes)
+///     .announce("udp://tracker.example:1337/announce")
+///     .build()?;
+/// println!("infohash {}", built.info_hash());
+/// println!("magnet  {}", built.magnet_uri());
+/// std::fs::write("ubuntu.torrent", &built.bytes)?;
+/// # Ok::<(), magnetite_core::Error>(())
+/// ```
+pub struct TorrentBuilder {
+    announce: Option<String>,
+    announce_list: Vec<Vec<String>>,
+    comment: Option<String>,
+    created_by: Option<String>,
+    creation_date: Option<i64>,
+    private: bool,
+    layout: BuilderLayout,
+}
+
+/// The payload side of a [`TorrentBuilder`]: one blob, or files below a
+/// root directory, kept in declaration order — the order BEP 3 digests
+/// pieces in.
+enum BuilderLayout {
+    Single {
+        name: String,
+        piece_length: u32,
+        content: Vec<u8>,
+    },
+    Multi {
+        name: String,
+        piece_length: u32,
+        files: Vec<BuilderFile>,
+    },
+}
+
+struct BuilderFile {
+    path: Vec<String>,
+    content: Vec<u8>,
+}
+
+impl TorrentBuilder {
+    /// Starts a single-file torrent: `name` is the suggested file name,
+    /// `piece_length` the tile size (the last piece may be shorter), and
+    /// `content` the whole payload — the digests are computed from it at
+    /// [`TorrentBuilder::build`] time.
+    #[must_use]
+    pub fn single_file(
+        name: impl Into<String>,
+        piece_length: u32,
+        content: impl Into<Vec<u8>>,
+    ) -> Self {
+        Self {
+            announce: None,
+            announce_list: Vec::new(),
+            comment: None,
+            created_by: None,
+            creation_date: None,
+            private: false,
+            layout: BuilderLayout::Single {
+                name: name.into(),
+                piece_length,
+                content: content.into(),
+            },
+        }
+    }
+
+    /// Starts a multi-file torrent: `name` is the suggested directory
+    /// name; files join with [`TorrentBuilder::file`] in declaration
+    /// order — the order pieces are digested across file boundaries.
+    #[must_use]
+    pub fn multi_file(name: impl Into<String>, piece_length: u32) -> Self {
+        Self {
+            announce: None,
+            announce_list: Vec::new(),
+            comment: None,
+            created_by: None,
+            creation_date: None,
+            private: false,
+            layout: BuilderLayout::Multi {
+                name: name.into(),
+                piece_length,
+                files: Vec::new(),
+            },
+        }
+    }
+
+    /// Adds one file (path components below the root directory, then the
+    /// file's bytes). Components must be non-empty and free of `/` and
+    /// `\` — BEP 3 spells paths as component lists, so a separator inside
+    /// a component would decode as a different path on another client.
+    #[must_use]
+    pub fn file(mut self, path: &[&str], content: impl Into<Vec<u8>>) -> Self {
+        if let BuilderLayout::Multi { files, .. } = &mut self.layout {
+            files.push(BuilderFile {
+                path: path.iter().map(ToString::to_string).collect(),
+                content: content.into(),
+            });
+        }
+        self
+    }
+
+    /// Sets the primary announce URL.
+    #[must_use]
+    pub fn announce(mut self, url: impl Into<String>) -> Self {
+        self.announce = Some(url.into());
+        self
+    }
+
+    /// Appends one BEP 12 announce tier (tried in order after the
+    /// primary announce URL).
+    #[must_use]
+    pub fn announce_tier(mut self, tier: Vec<String>) -> Self {
+        self.announce_list.push(tier);
+        self
+    }
+
+    /// Sets the free-form comment.
+    #[must_use]
+    pub fn comment(mut self, comment: impl Into<String>) -> Self {
+        self.comment = Some(comment.into());
+        self
+    }
+
+    /// Sets the creating application's name.
+    #[must_use]
+    pub fn created_by(mut self, created_by: impl Into<String>) -> Self {
+        self.created_by = Some(created_by.into());
+        self
+    }
+
+    /// Sets the creation timestamp (Unix seconds).
+    #[must_use]
+    pub const fn creation_date(mut self, creation_date: i64) -> Self {
+        self.creation_date = Some(creation_date);
+        self
+    }
+
+    /// Sets the BEP 27 private flag (trackers only, no DHT/PEX).
+    #[must_use]
+    pub const fn private(mut self, private: bool) -> Self {
+        self.private = private;
+        self
+    }
+
+    /// Encodes the canonical metainfo and validates it through the parse
+    /// path.
+    ///
+    /// # Errors
+    /// Returns [`Error::Metainfo`] when the piece length is zero, the
+    /// payload cannot tile into at least one piece, the piece count
+    /// exceeds [`MAX_PIECES`], or a path component is empty or carries a
+    /// path separator — the same shapes [`MetaInfo::parse`] (and every
+    /// mainstream client) rejects, caught before any bytes are emitted.
+    pub fn build(self) -> Result<BuiltTorrent> {
+        let TorrentBuilder {
+            private, layout, ..
+        } = self;
+        let header = TorrentHeader {
+            announce: self.announce,
+            announce_list: self.announce_list,
+            comment: self.comment,
+            created_by: self.created_by,
+            creation_date: self.creation_date,
+        };
+        let info = match layout {
+            BuilderLayout::Single {
+                name,
+                piece_length,
+                content,
+            } => build_single(&name, piece_length, &content, private)?,
+            BuilderLayout::Multi {
+                name,
+                piece_length,
+                files,
+            } => build_multi(&name, piece_length, &files, private)?,
+        };
+        encode_root(header, info)
+    }
+}
+
+/// The announce-side fields a [`TorrentBuilder`] carries into the root
+/// dictionary — everything the root dict holds besides `info`.
+struct TorrentHeader {
+    announce: Option<String>,
+    announce_list: Vec<Vec<String>>,
+    comment: Option<String>,
+    created_by: Option<String>,
+    creation_date: Option<i64>,
+}
+
+/// The single-file `info` dict: the parsed shape every mainstream client
+/// emits, built from the payload's own digests.
+fn build_single(
+    name: &str,
+    piece_length: u32,
+    content: &[u8],
+    private: bool,
+) -> Result<Value<'static>> {
+    validate_piece_length(piece_length)?;
+    if content.is_empty() {
+        return Err(Error::Metainfo(
+            "the payload is empty: a torrent needs at least one piece".into(),
+        ));
+    }
+    let pieces = piece_digests(content, piece_length)?;
+    let mut info = single_info_dict(name, content.len(), piece_length, pieces);
+    if private {
+        info.insert(Cow::Borrowed(b"private".as_slice()), Value::Int(1));
+    }
+    Ok(Value::Dict(info))
+}
+
+/// The multi-file `info` dict: file entries in declaration order, pieces
+/// digested across the file boundaries of their concatenation.
+fn build_multi(
+    name: &str,
+    piece_length: u32,
+    files: &[BuilderFile],
+    private: bool,
+) -> Result<Value<'static>> {
+    validate_piece_length(piece_length)?;
+    if files.is_empty() {
+        return Err(Error::Metainfo(
+            "the payload is empty: a torrent needs at least one piece".into(),
+        ));
+    }
+    let mut concatenated = Vec::new();
+    for file in files {
+        validate_path(&file.path)?;
+        concatenated.extend_from_slice(&file.content);
+    }
+    if concatenated.is_empty() {
+        return Err(Error::Metainfo(
+            "the payload is empty: a torrent needs at least one piece".into(),
+        ));
+    }
+    let pieces = piece_digests(&concatenated, piece_length)?;
+    let entries: Vec<Value<'static>> = files
+        .iter()
+        .map(|file| {
+            Value::Dict(BTreeMap::from([
+                (
+                    Cow::Borrowed(b"length".as_slice()),
+                    Value::Int(i64::try_from(file.content.len()).unwrap_or(i64::MAX)),
+                ),
+                (
+                    Cow::Borrowed(b"path".as_slice()),
+                    Value::List(
+                        file.path
+                            .iter()
+                            .map(|part| Value::Bytes(Cow::Owned(part.clone().into_bytes())))
+                            .collect(),
+                    ),
+                ),
+            ]))
+        })
+        .collect();
+    let mut info = BTreeMap::new();
+    info.insert(Cow::Borrowed(b"files".as_slice()), Value::List(entries));
+    info.insert(Cow::Borrowed(b"name".as_slice()), owned_bytes(name));
+    info.insert(
+        Cow::Borrowed(b"piece length".as_slice()),
+        Value::Int(i64::from(piece_length)),
+    );
+    info.insert(
+        Cow::Borrowed(b"pieces".as_slice()),
+        Value::Bytes(Cow::Owned(pieces)),
+    );
+    if private {
+        info.insert(Cow::Borrowed(b"private".as_slice()), Value::Int(1));
+    }
+    Ok(Value::Dict(info))
+}
+
+/// Encodes the root dict — the announce fields around the `info` dict —
+/// and re-parses the output through the validated parse path, so the
+/// infohash and every derived total come from the one validated path.
+fn encode_root(header: TorrentHeader, info: Value<'static>) -> Result<BuiltTorrent> {
+    let TorrentHeader {
+        announce,
+        announce_list,
+        comment,
+        created_by,
+        creation_date,
+    } = header;
+    let mut root = BTreeMap::new();
+    if let Some(announce) = &announce {
+        root.insert(Cow::Borrowed(b"announce".as_slice()), owned_bytes(announce));
+    }
+    if !announce_list.is_empty() {
+        let tiers: Vec<Value<'static>> = announce_list
+            .iter()
+            .map(|tier| Value::List(tier.iter().map(|url| owned_bytes(url)).collect()))
+            .collect();
+        root.insert(
+            Cow::Borrowed(b"announce-list".as_slice()),
+            Value::List(tiers),
+        );
+    }
+    if let Some(comment) = &comment {
+        root.insert(Cow::Borrowed(b"comment".as_slice()), owned_bytes(comment));
+    }
+    if let Some(created_by) = &created_by {
+        root.insert(
+            Cow::Borrowed(b"created by".as_slice()),
+            owned_bytes(created_by),
+        );
+    }
+    if let Some(creation_date) = creation_date {
+        root.insert(
+            Cow::Borrowed(b"creation date".as_slice()),
+            Value::Int(creation_date),
+        );
+    }
+    root.insert(Cow::Borrowed(b"info".as_slice()), info);
+    let bytes = bencode::encode_to_vec(&Value::Dict(root))?;
+    let metainfo = MetaInfo::parse(&bytes)?;
+    Ok(BuiltTorrent { bytes, metainfo })
+}
+
+/// A single-file `info` dict: the shape every mainstream client emits.
+fn single_info_dict(
+    name: &str,
+    length: usize,
+    piece_length: u32,
+    pieces: Vec<u8>,
+) -> BTreeMap<Cow<'static, [u8]>, Value<'static>> {
+    let mut info = BTreeMap::new();
+    info.insert(
+        Cow::Borrowed(b"length".as_slice()),
+        Value::Int(i64::try_from(length).unwrap_or(i64::MAX)),
+    );
+    info.insert(Cow::Borrowed(b"name".as_slice()), owned_bytes(name));
+    info.insert(
+        Cow::Borrowed(b"piece length".as_slice()),
+        Value::Int(i64::from(piece_length)),
+    );
+    info.insert(
+        Cow::Borrowed(b"pieces".as_slice()),
+        Value::Bytes(Cow::Owned(pieces)),
+    );
+    info
+}
+
+/// The `pieces` table: SHA-1 over each `piece_length` tile of the
+/// payload, in order — the digests every client verifies pieces against.
+fn piece_digests(content: &[u8], piece_length: u32) -> Result<Vec<u8>> {
+    let max_pieces = usize::try_from(MAX_PIECES).unwrap_or(usize::MAX);
+    let piece_count = content
+        .len()
+        .div_ceil(usize::try_from(piece_length).unwrap_or(usize::MAX));
+    if piece_count > max_pieces {
+        return Err(Error::Metainfo(format!(
+            "the payload needs {piece_count} pieces, the shared guard caps piece tables at {MAX_PIECES}"
+        )));
+    }
+    let mut pieces = Vec::with_capacity(piece_count * 20);
+    for chunk in content.chunks(usize::try_from(piece_length).unwrap_or(usize::MAX)) {
+        let digest: [u8; 20] = Sha1::digest(chunk).into();
+        pieces.extend_from_slice(&digest);
+    }
+    Ok(pieces)
+}
+
+/// The parse boundary's piece-length rule, applied one step earlier so a
+/// builder cannot emit a torrent the parser would reject.
+fn validate_piece_length(piece_length: u32) -> Result<()> {
+    if piece_length == 0 {
+        return Err(Error::Metainfo(
+            "`piece length` must be at least one byte".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Path components must address a file: non-empty, no separators — BEP 3
+/// spells paths as component lists, so a separator would decode as a
+/// different path on another client.
+fn validate_path(path: &[String]) -> Result<()> {
+    for component in path {
+        if component.is_empty() {
+            return Err(Error::Metainfo("path components must not be empty".into()));
+        }
+        if component.contains('/') || component.contains('\\') {
+            return Err(Error::Metainfo(format!(
+                "path component {component:?} must not contain `/` or `\\`; \
+                 spell paths as component lists"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// An owned byte-string value from a UTF-8 string.
+fn owned_bytes(value: &str) -> Value<'static> {
+    Value::Bytes(Cow::Owned(value.as_bytes().to_vec()))
+}
+
+/// The output of [`TorrentBuilder::build`]: the canonical metainfo bytes
+/// and the metainfo parsed back out of them — the parse is the single
+/// validation and infohashing path, so the two fields always agree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltTorrent {
+    /// The canonical bencode of the whole metainfo dictionary: what a
+    /// `.torrent` file contains and what trackers and peers hash.
+    pub bytes: Vec<u8>,
+    /// The same bytes reparsed through [`MetaInfo::parse`] — fields,
+    /// digest table, and the raw-slice infohash, validated on the way in.
+    pub metainfo: MetaInfo,
+}
+
+impl BuiltTorrent {
+    /// The torrent's infohash — SHA-1 over the raw `info` dict bytes of
+    /// [`BuiltTorrent::bytes`].
+    #[must_use]
+    pub const fn info_hash(&self) -> InfoHash {
+        self.metainfo.info_hash
+    }
+
+    /// The canonical BEP 9 magnet URI for this torrent: the infohash, the
+    /// display name, and every tracker (the primary announce first),
+    /// percent-encoded the way [`crate::magnet::parse`] round-trips.
+    #[must_use]
+    pub fn magnet_uri(&self) -> String {
+        let name = match &self.metainfo.info {
+            TorrentInfo::Single { name, .. } | TorrentInfo::Multi { name, .. } => name.clone(),
+        };
+        let mut trackers = Vec::new();
+        if let Some(announce) = &self.metainfo.announce {
+            trackers.push(announce.clone());
+        }
+        for tier in &self.metainfo.announce_list {
+            for tracker in tier {
+                if !trackers.contains(tracker) {
+                    trackers.push(tracker.clone());
+                }
+            }
+        }
+        MagnetUri {
+            display_name: Some(name),
+            info_hash: Some(self.metainfo.info_hash),
+            other_xt: Vec::new(),
+            trackers,
+            web_seeds: Vec::new(),
+            peers: Vec::new(),
+            length: None,
+            extra: Vec::new(),
+        }
+        .to_string()
     }
 }
 
