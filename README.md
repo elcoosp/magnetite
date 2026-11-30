@@ -83,6 +83,11 @@ Both outputs are the exact assertions pinned by the end-to-end tests in
 - **Magnet URIs that round-trip** — BEP 9 parsing of hex and base32 `xt` infohashes,
   deduplicated `tr`/`ws`/`x.pe` values, unknown parameters preserved, and a `Display`
   implementation that re-serializes canonically (`crates/magnetite-core/src/magnet.rs`).
+- **Torrent construction, not just parsing** — `TorrentBuilder` turns payload bytes into
+  canonical BEP 3 metainfo: one digest loop for the `pieces` table, byte-sorted
+  dictionaries, and output re-validated through `MetaInfo::parse`, so the infohash and
+  every derived total come from the same path parsing uses — plus a canonical BEP 9
+  `magnet_uri` for the built torrent (`crates/magnetite-core/src/metainfo.rs`).
 - **UDP tracker client, runtime-free** — BEP 15 connect/announce/scrape handshake over plain
   `std::net` with read/write timeouts: up to 74 infohashes per scrape answered with one
   `(seeders, completed, leechers)` tuple per swarm, announce replies parsed with the peer
@@ -108,6 +113,12 @@ Both outputs are the exact assertions pinned by the end-to-end tests in
   a second `Bitfield` is a typed error, and pieces that fail verification are
   requeued through `retry_rejected`, so one corrupt delivery costs a retry instead
   of the download (`crates/magnetite-core/src/session.rs`).
+- **A session edge that writes both directions** — the `tokio` stream session reads and
+  routes peer frames through the pump, and its send seam writes the frames the caller
+  composes: the wire `Cancel` for a canceled request, the BEP 10 extended handshake that
+  advertises `ut_pex`, and the BEP 11 `ut_pex` deltas a `PexLedger` composes — full-duplex
+  peer exchange over one session, demonstrated by the `pex_stream` demo
+  (`crates/magnetite-core/src/session_stream.rs`).
 - **Swarm-level endgame and upload policy, runtime-free** — one shared `EndgameBoard`
   per torrent tracks which blocks are missing and how many connections chase each:
   fresh requests are handed out with no cross-connection duplicates, the endgame is
@@ -207,11 +218,27 @@ fn main() -> Result<(), magnetite_core::Error> {
 
 All fallible APIs return `magnetite_core::Result` with the typed `Error` described above;
 public items are documented (`missing_docs = warn`), so `cargo doc --open` covers the rest.
+Building a torrent is a library call too — payload bytes in, canonical metainfo and its
+magnet URI out:
+
+```rust
+use magnetite_core::metainfo::TorrentBuilder;
+
+let built = TorrentBuilder::single_file("demo.bin", 262_144, content)
+    .announce("udp://tracker.example:1337/announce")
+    .build()?;
+std::fs::write("demo.torrent", &built.bytes)?;
+println!("infohash {}, magnet {}", built.info_hash(), built.magnet_uri());
+```
+
 Runnable consumer demos live in `crates/magnetite-core/examples/`:
 `download_pump` (torrent construction, magnet round-trip, and the session pump fed by a
 fake peer), `reject_and_requeue` (a corrupted delivery retried through the requeue loop),
-and `endgame_swarm` (two pumps racing one shared endgame board, then the leech turns
-seeder): `cargo run -p magnetite-core --example <name>`.
+`endgame_swarm` (two pumps racing one shared endgame board, then the leech turns
+seeder), `torrent_builder` (payload bytes to canonical metainfo, infohash, and
+magnet URI), and `pex_stream` (`--features stream`: full-duplex peer exchange over a
+real TCP pair):
+`cargo run -p magnetite-core --example <name>`.
 
 ## Performance
 
