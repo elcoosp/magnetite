@@ -647,6 +647,7 @@ version = "0.8.0"
 dependencies = [
  "criterion",
  "magnetite-core",
+ "magnetite-strategies",
  "proptest",
  "sha1",
  "tokio",
@@ -657,7 +658,9 @@ dependencies = [
 name = "magnetite-strategies"
 version = "0.8.0"
 dependencies = [
+ "criterion",
  "magnetite-core",
+ "magnetite-dht",
  "proptest",
 ]
 
