@@ -130,6 +130,15 @@ name = "utp_stream"
 harness = false
 required-features = ["utp-socket"]
 
+# The swarm bench needs `tokio` (it composes `StreamSession`s), so it is
+# gated behind the `stream` feature: the default `cargo bench` run (no
+# features) stays runtime-free. It measures the multi-peer coordination
+# cost the swarm adds on top of the per-connection I/O edge.
+[[bench]]
+name = "swarm"
+harness = false
+required-features = ["stream"]
+
 # The session-over-uTP example needs `tokio`'s net + rt and both I/O edges
 # (`stream` for the peer-wire session reader, `utp-socket` for the uTP
 # transport), so it is gated behind both features.
@@ -153,6 +162,13 @@ required-features = ["stream"]
 # real TCP pair, so it needs the same runtime.
 [[example]]
 name = "pex_stream"
+required-features = ["stream"]
+
+# The swarm-download example composes two loopback peers into one shared
+# `MemoryStorage` through the swarm driver, so it needs the `stream`
+# feature's `tokio` runtime.
+[[example]]
+name = "swarm_download"
 required-features = ["stream"]
 
 [lints]
