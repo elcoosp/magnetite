@@ -23,7 +23,10 @@
 //! stream session's TCP reader and the uTP transport's UDP socket edge,
 //! whose `utp_socket::UtpStream` `AsyncRead` + `AsyncWrite` shell the
 //! stream session reader accepts directly — peer-wire sessions ride uTP
-//! the way they ride TCP.
+//! the way they ride TCP — and, behind the `stream` feature, the
+//! [`swarm`] driver that composes many stream sessions over one shared
+//! [`storage`] backend and one shared endgame ledger into a download that
+//! runs to its last piece.
 //!
 //! ## Design contract
 //!
@@ -40,7 +43,8 @@
 //!   `miette::Diagnostic`.
 //! - Forward compatibility (the M4 hardening seam): public enums whose
 //!   variant sets track the ecosystem — the [`Error`] taxonomy, the wire
-//!   `Message`, the session/serve/step events, [`downloader::PieceStrategy`],
+//!   `Message`, the session/serve/step events, the swarm event,
+//!   [`downloader::PieceStrategy`],
 //!   and uTP's `Incoming` — are `#[non_exhaustive]`. Consumers match with a
 //!   catch-all arm, so a variant a future drop adds is data to handle, not
 //!   a compile break. Grammar-pinned enums (the bencode `Value`,
@@ -62,6 +66,8 @@ pub mod session;
 #[cfg(feature = "stream")]
 pub mod session_stream;
 pub mod storage;
+#[cfg(feature = "stream")]
+pub mod swarm;
 pub mod tracker;
 pub mod utp;
 #[cfg(feature = "utp-socket")]
