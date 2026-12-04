@@ -67,9 +67,12 @@ fn loopback_pair_completes_the_bep5_introduction_and_announce_flow() {
     let a = DhtNode::bind(NodeId::from_bytes([0xAA; 20]), timeout).expect("node A binds");
     let b = DhtNode::bind(NodeId::from_bytes([0xBB; 20]), timeout).expect("node B binds");
     // Addresses and ids are captured before the nodes move into the serving
-    // threads below.
-    let a_addr = a.local_addr().expect("bound socket");
-    let b_addr = b.local_addr().expect("bound socket");
+    // threads below. The nodes bind the `0.0.0.0` wildcard, so `local_addr`
+    // reports an unspecified host that is only routable on Linux; retarget the
+    // same port on loopback so the datagrams are deliverable everywhere.
+    let loopback = |addr: SocketAddr| SocketAddr::from(([127, 0, 0, 1], addr.port()));
+    let a_addr = loopback(a.local_addr().expect("bound socket"));
+    let b_addr = loopback(b.local_addr().expect("bound socket"));
     let a_id = a.self_id();
     let b_id = b.self_id();
     let info_hash = [0x42_u8; 20];

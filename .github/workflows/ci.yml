@@ -109,4 +109,18 @@ jobs:
         run: |
           baseline=$(git describe --tags --abbrev=0 --match 'v*')
           echo "baseline tag: $baseline"
-          cargo semver-checks check-release --baseline-rev "$baseline"
+          # A crate added after the baseline has nothing to diff against, and
+          # `check-release` errors on it ("package not found"). Exclude every
+          # current crate the baseline does not already ship so the gate only
+          # diffs crates that exist on both sides.
+          baseline_crates=$(git ls-tree -r --name-only "$baseline" \
+            | sed -nE 's#^crates/([^/]+)/Cargo.toml$#\1#p')
+          excludes=()
+          for manifest in crates/*/Cargo.toml; do
+            name=$(basename "$(dirname "$manifest")")
+            if ! grep -qx "$name" <<<"$baseline_crates"; then
+              echo "excluding $name (absent from $baseline)"
+              excludes+=(--exclude "$name")
+            fi
+          done
+          cargo semver-checks check-release --baseline-rev "$baseline" "${excludes[@]}"

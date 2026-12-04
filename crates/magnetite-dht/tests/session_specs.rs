@@ -62,7 +62,13 @@ impl Seed {
         if let Some((info_hash, peer)) = announced {
             node.store_mut().announce(info_hash, peer);
         }
-        let addr = node.local_addr().expect("seed local addr");
+        // The node binds the `0.0.0.0` wildcard, so `local_addr` reports an
+        // unspecified host that is only routable on Linux; retarget the same
+        // port on loopback so seeds are reachable on every platform.
+        let addr = SocketAddr::from((
+            [127, 0, 0, 1],
+            node.local_addr().expect("seed local addr").port(),
+        ));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_flag = stop.clone();
         let handle = std::thread::spawn(move || {
@@ -123,7 +129,12 @@ async fn the_session_answers_queries_and_records_its_peer() {
     let seed = Seed::spawn(0x11, &[], None);
     // The ping is a blocking client call: run it off the test thread so
     // the current-thread runtime keeps polling the session's responder.
-    let session_addr = session.local_addr().expect("session addr");
+    // The session binds the `0.0.0.0` wildcard; retarget its reported port on
+    // loopback so the blocking ping reaches it on every platform.
+    let session_addr = SocketAddr::from((
+        [127, 0, 0, 1],
+        session.local_addr().expect("session addr").port(),
+    ));
     let pinged = tokio::task::spawn_blocking(move || seed.stop_serving().ping(session_addr))
         .await
         .expect("ping thread runs")

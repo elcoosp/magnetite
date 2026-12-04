@@ -24,7 +24,7 @@
 //! whose `utp_socket::UtpStream` `AsyncRead` + `AsyncWrite` shell the
 //! stream session reader accepts directly — peer-wire sessions ride uTP
 //! the way they ride TCP — and, behind the `stream` feature, the
-//! [`swarm`] driver that composes many stream sessions over one shared
+//! `swarm` driver that composes many stream sessions over one shared
 //! [`storage`] backend and one shared endgame ledger into a download that
 //! runs to its last piece.
 //!

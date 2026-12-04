@@ -333,11 +333,19 @@ mod tests {
             .expect("loopback bind succeeds")
     }
 
+    // The node binds the `0.0.0.0` wildcard, so `local_addr` reports an
+    // unspecified host. Sending to `0.0.0.0` is only routable on Linux;
+    // macOS and Windows reject it with "No route to host". Retarget the
+    // same port on loopback so the datagram is deliverable everywhere.
+    fn loopback(addr: SocketAddr) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], addr.port()))
+    }
+
     #[test]
     fn ping_records_the_contact_in_the_table() {
         let server = node(0x11);
         let client = node(0x22);
-        let addr = server.local_addr().expect("local addr");
+        let addr = loopback(server.local_addr().expect("local addr"));
         let client_addr = client.local_addr().expect("local addr");
         let handle = std::thread::spawn(move || {
             let mut server = server;
@@ -378,7 +386,10 @@ mod tests {
         let mut server = node(0x44);
         let probe = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
         probe
-            .send_to(b"not bencode", server.local_addr().expect("local addr"))
+            .send_to(
+                b"not bencode",
+                loopback(server.local_addr().expect("local addr")),
+            )
             .expect("sent");
         match server.serve_once().expect("serve succeeds") {
             ServedEvent::Malformed { reason } => {

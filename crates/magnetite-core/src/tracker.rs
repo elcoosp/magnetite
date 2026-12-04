@@ -348,7 +348,7 @@ pub struct ScrapeResponse {
 /// A scrape of at least one infohash never legitimately answers with zero
 /// tuples, so an empty body is a typed error; trackers that do not
 /// implement scrape answer with the action-3 error reply, which
-/// [`split_response_header`] surfaces as [`Error::Tracker`].
+/// `split_response_header` surfaces as [`Error::Tracker`].
 ///
 /// # Errors
 /// Returns [`Error::Tracker`] when the header is short or mismatched, the
